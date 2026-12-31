@@ -56,7 +56,11 @@ data class Analysis(
 val details: String,
 val atr: Double,
 val dxyChange: Double?,
-val wtiChange: Double?
+val wtiChange: Double?,
+val turtleSoupSignal: String = "WAIT",
+    val turtleSoupEntry: Double? = null,
+    val turtleSoupStopLoss: Double? = null,
+    val turtleSoupReason: String = "No setup"
 )
 
 data class TimeframeResult(
@@ -70,6 +74,809 @@ data class TradeLevels(
     val tp1: Double,
     val tp2: Double
 )
+data class SilverBulletResult(
+    val activeWindow: Boolean,
+    val signal: String,
+    val liquiditySweep: Boolean,
+    val displacement: Boolean,
+    val fvg: Boolean,
+    val entry: Double?,
+    val stopLoss: Double?,
+    val reason: String
+)
+data class TurtleSoupResult(
+    val signal: String,
+    val pdh: Double?,
+    val pdl: Double?,
+    val liquiditySweep: Boolean,
+    val reason: String,
+    val sweepHigh: Double? = null,
+    val sweepLow: Double? = null,
+    val entry: Double? = null,
+    val stopLoss: Double? = null
+)
+data class PreviousDayLevels(
+    val pdh: Double,
+    val pdl: Double
+)
+private fun detectTurtleSoup(
+    candles: List<Candle>,
+    pdh: Double,
+    pdl: Double,
+    atr: Double
+): TurtleSoupResult {
+
+    if (
+        candles.size < 2 ||
+        !pdh.isFinite() ||
+        !pdl.isFinite() ||
+        !atr.isFinite() ||
+        pdh <= 0.0 ||
+        pdl <= 0.0 ||
+        atr <= 0.0 ||
+        pdh <= pdl
+    ) {
+        return TurtleSoupResult(
+            "WAIT", pdh, pdl, false,
+            "Invalid Turtle Soup data"
+        )
+    }
+
+    val candle = candles.last()
+
+    if (
+        !candle.open.isFinite() ||
+        !candle.high.isFinite() ||
+        !candle.low.isFinite() ||
+        !candle.close.isFinite() ||
+        candle.high < candle.low ||
+        candle.high < maxOf(candle.open, candle.close) ||
+        candle.low > minOf(candle.open, candle.close)
+    ) {
+        return TurtleSoupResult(
+            "WAIT", pdh, pdl, false,
+            "Invalid candle data"
+        )
+    }
+
+    val body = kotlin.math.abs(candle.close - candle.open)
+
+    val lowerWick =
+        minOf(candle.open, candle.close) - candle.low
+
+    val upperWick =
+        candle.high - maxOf(candle.open, candle.close)
+
+    val minimumSweep = atr * 0.10
+
+    val bullishSweep =
+        candle.low < pdl &&
+        candle.close > pdl &&
+        candle.close > candle.open &&
+        (pdl - candle.low) >= minimumSweep &&
+        lowerWick >= body
+
+    val bearishSweep =
+        candle.high > pdh &&
+        candle.close < pdh &&
+        candle.close < candle.open &&
+        (candle.high - pdh) >= minimumSweep &&
+        upperWick >= body
+
+    return when {
+
+        bullishSweep -> TurtleSoupResult(
+            signal = "BUY",
+            pdh = pdh,
+            pdl = pdl,
+            liquiditySweep = true,
+            sweepLow = candle.low,
+            entry = candle.close,
+            stopLoss = candle.low,
+            reason = "Bullish Turtle Soup: ATR sweep + rejection wick"
+        )
+
+        bearishSweep -> TurtleSoupResult(
+            signal = "SELL",
+            pdh = pdh,
+            pdl = pdl,
+            liquiditySweep = true,
+            sweepHigh = candle.high,
+            entry = candle.close,
+            stopLoss = candle.high,
+            reason = "Bearish Turtle Soup: ATR sweep + rejection wick"
+        )
+
+        else -> TurtleSoupResult(
+            signal = "WAIT",
+            pdh = pdh,
+            pdl = pdl,
+            liquiditySweep = false,
+            reason = "No confirmed Turtle Soup setup"
+        )
+    }
+}
+private fun isSilverBulletWindow(timestamp: Long): Boolean {
+    val zone = java.time.ZoneId.of("America/New_York")
+    val time = java.time.Instant.ofEpochMilli(timestamp)
+        .atZone(zone)
+
+    val minutes = time.hour * 60 + time.minute
+
+    return (minutes >= 180 && minutes < 240) ||
+           (minutes >= 600 && minutes < 660)
+}
+
+
+private fun detectLiquiditySweep(
+    candles: List<Candle>,
+    lookback: Int = 10
+): String {
+    if (lookback <= 0 || candles.size < lookback + 1) {
+        return "WAIT"
+    }
+
+    val previous = candles
+        .drop(candles.size - lookback - 1)
+        .dropLast(1)
+
+    val last = candles.last()
+
+    if (!last.open.isFinite() ||
+    !last.high.isFinite() ||
+    !last.low.isFinite() ||
+    !last.close.isFinite() ||
+    last.low <= 0.0 ||
+    last.high <= last.low ||
+    last.open < last.low ||
+    last.open > last.high ||
+    last.close < last.low ||
+    last.close > last.high ||
+    previous.any {
+        !it.open.isFinite() ||
+        !it.high.isFinite() ||
+        !it.low.isFinite() ||
+        !it.close.isFinite() ||
+        it.low <= 0.0 ||
+        it.high <= it.low ||
+        it.open < it.low ||
+        it.open > it.high ||
+        it.close < it.low ||
+        it.close > it.high
+    }
+) return "WAIT"
+
+    val previousHigh = previous.maxOf { it.high }
+    val previousLow = previous.minOf { it.low }
+
+    val body = abs(last.close - last.open)
+    val lowerWick = minOf(last.open, last.close) - last.low
+    val upperWick = last.high - maxOf(last.open, last.close)
+
+    return when {
+        last.low < previousLow &&
+            last.close > previousLow &&
+            last.close > last.open &&
+            lowerWick >= body * 0.5 -> "BUY"
+
+        last.high > previousHigh &&
+            last.close < previousHigh &&
+            last.close < last.open &&
+            upperWick >= body * 0.5 -> "SELL"
+
+        else -> "WAIT"
+    }
+}
+
+private fun detectDisplacement(
+    candles: List<Candle>,
+    atr: Double,
+    direction: String
+): Boolean {
+    if (candles.isEmpty() ||
+        !atr.isFinite() ||
+        atr <= 0.0
+    ) return false
+
+    val candle = candles.last()
+
+    if (!candle.open.isFinite() ||
+        !candle.high.isFinite() ||
+        !candle.low.isFinite() ||
+        !candle.close.isFinite() ||
+        candle.high <= candle.low
+    ) return false
+
+    val body = abs(candle.close - candle.open)
+    val range = candle.high - candle.low
+
+    if (body < atr * 0.7 ||
+        body / range < 0.6
+    ) return false
+
+    return when (direction) {
+        "BUY" -> candle.close > candle.open
+        "SELL" -> candle.close < candle.open
+        else -> false
+    }
+}
+
+
+
+private fun detectFVG(
+    candles: List<Candle>,
+    direction: String
+): Boolean {
+    if (candles.size < 3) return false
+
+    val first = candles[candles.size - 3]
+    val third = candles.last()
+
+    return when (direction) {
+        "BUY" -> third.low > first.high
+        "SELL" -> third.high < first.low
+        else -> false
+    }
+}
+
+private fun detectSmartFVG(
+    candles: List<Candle>,
+    atr: Double,
+    direction: String
+): FVGResult {
+
+    if (candles.size < 3 || atr <= 0.0 || !atr.isFinite()) {
+        return FVGResult(
+            false, direction, 0.0,
+            false, null, "Insufficient data"
+        )
+    }
+
+    val first = candles[candles.size - 3]
+    val middle = candles[candles.size - 2]
+    val third = candles.last()
+val recentCandles = listOf(first, middle, third)
+
+if (recentCandles.any { candle ->
+        !candle.open.isFinite() ||
+        !candle.high.isFinite() ||
+        !candle.low.isFinite() ||
+        !candle.close.isFinite() ||
+        candle.low <= 0.0 ||
+        candle.high < candle.low ||
+        candle.high < maxOf(candle.open, candle.close) ||
+        candle.low > minOf(candle.open, candle.close)
+    }
+) {
+    return FVGResult(
+        false, direction, 0.0,
+        false, null, "Invalid candle data"
+    )
+}
+if (direction != "BUY" && direction != "SELL") {
+    return FVGResult(
+        false, direction, 0.0,
+        false, null, "Invalid direction"
+    )
+}
+    val gap = when (direction) {
+        "BUY" -> third.low - first.high
+        "SELL" -> first.low - third.high
+        else -> 0.0
+    }
+
+    if (gap <= 0.0) {
+        return FVGResult(
+            false, direction, 0.0,
+            false, null, "No FVG detected"
+        )
+    }
+
+    val body = kotlin.math.abs(middle.close - middle.open)
+
+    val displacement = when (direction) {
+        "BUY" -> middle.close > middle.open &&
+                body >= atr * 0.7
+
+        "SELL" -> middle.close < middle.open &&
+                body >= atr * 0.7
+
+        else -> false
+    }
+
+    val strong = gap >= atr * 0.15 && displacement
+
+    val entry = when (direction) {
+        "BUY" -> (first.high + third.low) / 2.0
+        "SELL" -> (third.high + first.low) / 2.0
+        else -> null
+    }
+
+    val reason = when {
+        strong -> "Strong FVG + Displacement"
+        displacement -> "Weak FVG - Small Gap"
+        else -> "Weak FVG - No Displacement"
+    }
+
+    return FVGResult(
+        true,
+        direction,
+        gap,
+        strong,
+        entry,
+        reason
+    )
+}
+
+private fun calculateOTE(
+    candles: List<Candle>,
+    direction: String
+): OTEResult {
+
+    if (candles.size < 20) {
+        return OTEResult(
+            false, direction,
+            0.0, 0.0, null,
+            "Not enough candles"
+        )
+    }
+
+    val recent = candles.takeLast(20)
+if (recent.any { candle ->
+        !candle.open.isFinite() ||
+        !candle.high.isFinite() ||
+        !candle.low.isFinite() ||
+        !candle.close.isFinite() ||
+        candle.low <= 0.0 ||
+        candle.high <= candle.low ||
+        candle.open < candle.low ||
+        candle.open > candle.high ||
+        candle.close < candle.low ||
+        candle.close > candle.high
+    }
+) {
+    return OTEResult(
+        false, direction,
+        0.0, 0.0, null,
+        "Invalid candle data"
+    )
+}
+    val swingHighIndex =
+        recent.indices.maxByOrNull {
+            recent[it].high
+        } ?: return OTEResult(
+            false, direction,
+            0.0, 0.0, null,
+            "Swing High not found"
+        )
+
+    val swingLowIndex =
+        recent.indices.minByOrNull {
+            recent[it].low
+        } ?: return OTEResult(
+            false, direction,
+            0.0, 0.0, null,
+            "Swing Low not found"
+        )
+
+    val swingHigh = recent[swingHighIndex].high
+    val swingLow = recent[swingLowIndex].low
+
+    val range = swingHigh - swingLow
+
+    if (!range.isFinite() || range <= 0.0) {
+        return OTEResult(
+            false, direction,
+            0.0, 0.0, null,
+            "Invalid swing range"
+        )
+    }
+
+    val zoneLow: Double
+    val zoneHigh: Double
+
+    when (direction) {
+
+        "BUY" -> {
+            if (swingLowIndex >= swingHighIndex) {
+                return OTEResult(
+                    false, direction,
+                    0.0, 0.0, null,
+                    "Invalid bullish impulse"
+                )
+            }
+
+            zoneLow = swingHigh - range * 0.79
+            zoneHigh = swingHigh - range * 0.62
+        }
+
+        "SELL" -> {
+            if (swingHighIndex >= swingLowIndex) {
+                return OTEResult(
+                    false, direction,
+                    0.0, 0.0, null,
+                    "Invalid bearish impulse"
+                )
+            }
+
+            zoneLow = swingLow + range * 0.62
+            zoneHigh = swingLow + range * 0.79
+        }
+
+        else -> {
+            return OTEResult(
+                false, direction,
+                0.0, 0.0, null,
+                "Invalid direction"
+            )
+        }
+    }
+
+    val price = candles.last().close
+
+if (!price.isFinite() || price <= 0.0 ||
+    !zoneLow.isFinite() || !zoneHigh.isFinite() ||
+    zoneLow <= 0.0 || zoneHigh <= zoneLow
+) {
+    return OTEResult(
+        false, direction,
+        0.0, 0.0, null,
+        "Invalid OTE price or zone"
+    )
+}
+
+    val valid =
+        price >= zoneLow &&
+        price <= zoneHigh
+
+    return OTEResult(
+        valid = valid,
+        direction = direction,
+        zoneLow = zoneLow,
+        zoneHigh = zoneHigh,
+        entry = if (valid) price else null,
+        reason = if (valid) {
+            "Confirmed OTE impulse zone"
+        } else {
+            "Price outside OTE zone"
+        }
+    )
+}
+data class MarketStructureResult(
+    val signal: String,
+    val bullishMSS: Boolean,
+    val bearishMSS: Boolean,
+    val bullishBOS: Boolean,
+    val bearishBOS: Boolean,
+    val swingHigh: Double?,
+    val swingLow: Double?,
+    val reason: String
+)
+data class FVGResult(
+    val detected: Boolean,
+    val direction: String,
+    val size: Double,
+    val strong: Boolean,
+    val entry: Double?,
+    val reason: String
+)
+data class OTEResult(
+    val valid: Boolean,
+    val direction: String,
+    val zoneLow: Double,
+    val zoneHigh: Double,
+    val entry: Double?,
+    val reason: String
+)
+
+private fun detectMarketStructure(
+    candles: List<Candle>,
+    lookback: Int = 10
+): MarketStructureResult {
+
+    fun waitResult(reason: String): MarketStructureResult {
+        return MarketStructureResult(
+            signal = "WAIT",
+            bullishMSS = false,
+            bearishMSS = false,
+            bullishBOS = false,
+            bearishBOS = false,
+            swingHigh = null,
+            swingLow = null,
+            reason = reason
+        )
+    }
+
+    if (lookback < 2 || candles.size < 10) {
+        return waitResult("Not enough candles")
+    }
+
+    val scanBars = maxOf(lookback * 4, 40)
+    val recent = candles.takeLast(scanBars)
+
+    if (recent.size < 10) {
+        return waitResult("Not enough candles for Pivot detection")
+    }
+
+    for (candle in recent) {
+        if (
+            !candle.open.isFinite() ||
+            !candle.high.isFinite() ||
+            !candle.low.isFinite() ||
+            !candle.close.isFinite() ||
+            candle.high < candle.low ||
+            candle.high < candle.open ||
+            candle.high < candle.close ||
+            candle.low > candle.open ||
+            candle.low > candle.close
+        ) {
+            return waitResult("Invalid candle data")
+        }
+    }
+
+    val pivotHighs = mutableListOf<Pair<Int, Double>>()
+    val pivotLows = mutableListOf<Pair<Int, Double>>()
+
+    for (i in 2 until recent.size - 2) {
+        val high = recent[i].high
+        val low = recent[i].low
+
+        val isPivotHigh = (1..2).all { offset ->
+            high > recent[i - offset].high &&
+            high > recent[i + offset].high
+        }
+
+        val isPivotLow = (1..2).all { offset ->
+            low < recent[i - offset].low &&
+            low < recent[i + offset].low
+        }
+
+        if (isPivotHigh) pivotHighs.add(i to high)
+        if (isPivotLow) pivotLows.add(i to low)
+    }
+
+    if (pivotHighs.size < 2 || pivotLows.size < 2) {
+        return waitResult("Not enough confirmed Swing Points")
+    }
+
+    val previousSwingHigh = pivotHighs[pivotHighs.size - 2].second
+    val lastSwingHigh = pivotHighs.last().second
+
+    val previousSwingLow = pivotLows[pivotLows.size - 2].second
+    val lastSwingLow = pivotLows.last().second
+
+    val higherHigh = lastSwingHigh > previousSwingHigh
+    val higherLow = lastSwingLow > previousSwingLow
+
+    val lowerHigh = lastSwingHigh < previousSwingHigh
+    val lowerLow = lastSwingLow < previousSwingLow
+
+    val trend = when {
+        higherHigh && higherLow -> "BULLISH"
+        lowerHigh && lowerLow -> "BEARISH"
+        else -> "NEUTRAL"
+    }
+
+    val previousClose = recent[recent.size - 2].close
+    val last = recent.last()
+
+    val bullishBreak =
+        previousClose <= lastSwingHigh &&
+        last.close > lastSwingHigh
+
+    val bearishBreak =
+        previousClose >= lastSwingLow &&
+        last.close < lastSwingLow
+
+    val bullishBOS = trend == "BULLISH" && bullishBreak
+    val bearishBOS = trend == "BEARISH" && bearishBreak
+
+    val bullishMSS = trend == "BEARISH" && bullishBreak
+    val bearishMSS = trend == "BULLISH" && bearishBreak
+
+    val signal = when {
+        bullishMSS || bullishBOS -> "BUY"
+        bearishMSS || bearishBOS -> "SELL"
+        else -> "WAIT"
+    }
+
+    val reason = when {
+        bullishMSS ->
+            "Bullish MSS: price broke above the last Swing High"
+        bearishMSS ->
+            "Bearish MSS: price broke below the last Swing Low"
+        bullishBOS ->
+            "Bullish BOS: bullish structure continuation"
+        bearishBOS ->
+            "Bearish BOS: bearish structure continuation"
+        trend == "BULLISH" ->
+            "Bullish structure: HH + HL"
+        trend == "BEARISH" ->
+            "Bearish structure: LH + LL"
+        else ->
+            "Neutral market structure"
+    }
+
+    return MarketStructureResult(
+        signal = signal,
+        bullishMSS = bullishMSS,
+        bearishMSS = bearishMSS,
+        bullishBOS = bullishBOS,
+        bearishBOS = bearishBOS,
+        swingHigh = lastSwingHigh,
+        swingLow = lastSwingLow,
+        reason = reason
+    )
+}
+
+private fun calculateSilverBullet(
+    candles: List<Candle>,
+    atr: Double
+): SilverBulletResult {
+
+    if (candles.size < 20 || !atr.isFinite() || atr <= 0.0) {
+        return SilverBulletResult(
+            false, "WAIT", false, false,
+            false, null, null,
+            "Not enough valid data"
+        )
+    }
+
+    val last = candles.last()
+
+    val activeWindow = isSilverBulletWindow(last.time)
+
+    if (!activeWindow) {
+        return SilverBulletResult(
+            false, "WAIT", false, false,
+            false, null, null,
+            "Outside Silver Bullet window"
+        )
+    }
+
+    // 1. Liquidity Sweep
+    val sweep = detectLiquiditySweep(candles.dropLast(2))
+
+    if (sweep == "WAIT") {
+        return SilverBulletResult(
+            true, "WAIT", false, false,
+            false, null, null,
+            "Liquidity sweep not detected"
+        )
+    }
+
+    val sweepCandle = candles[candles.size - 3]
+
+    // 2. Displacement
+    val displacement = detectDisplacement(
+        candles.dropLast(1),
+        atr,
+        sweep
+    )
+
+    // 3. FVG
+    val smartFVG = detectSmartFVG(candles, atr, sweep)
+    val fvg = smartFVG.detected && smartFVG.strong
+
+    // 4. Market Structure
+   val marketStructure = detectMarketStructure(candles.dropLast(1))
+
+val mssConfirmed = when (sweep) {
+    "BUY" -> marketStructure.bullishMSS
+    "SELL" -> marketStructure.bearishMSS
+    else -> false
+}
+
+    // 5. OTE
+    val ote = calculateOTE(candles, sweep)
+
+    if (!displacement || !fvg || !mssConfirmed || !ote.valid) {
+        return SilverBulletResult(
+            activeWindow = true,
+            signal = "WAIT",
+            liquiditySweep = true,
+            displacement = displacement,
+            fvg = fvg,
+            entry = null,
+            stopLoss = null,
+            reason = "Waiting for full confirmation"
+        )
+    }
+
+    // 6. FVG zone boundaries
+    val first = candles[candles.size - 3]
+    val third = candles.last()
+
+    val fvgLow: Double
+    val fvgHigh: Double
+
+    when (sweep) {
+        "BUY" -> {
+            fvgLow = first.high
+            fvgHigh = third.low
+        }
+
+        "SELL" -> {
+            fvgLow = third.high
+            fvgHigh = first.low
+        }
+
+        else -> {
+            return SilverBulletResult(
+                true, "WAIT", true, true,
+                true, null, null,
+                "Invalid direction"
+            )
+        }
+    }
+
+    // 7. Intersection of FVG and OTE
+   val overlapLow = maxOf(fvgLow, ote.zoneLow)
+val overlapHigh = minOf(fvgHigh, ote.zoneHigh)
+    if (!overlapLow.isFinite() ||
+        !overlapHigh.isFinite() ||
+        overlapLow >= overlapHigh
+    ) {
+        return SilverBulletResult(
+            true, "WAIT", true, true,
+            true, null, null,
+            "FVG and OTE zones do not overlap"
+        )
+    }
+val currentPrice = candles.last().close
+
+if (!currentPrice.isFinite() ||
+    currentPrice <= 0.0 ||
+    currentPrice < overlapLow ||
+    currentPrice > overlapHigh
+) {
+    return SilverBulletResult(
+        true, "WAIT", true, true,
+        true, null, null,
+        "Current price outside FVG + OTE overlap"
+    )
+}
+    // Entry at the middle of the common zone
+    val entry = (overlapLow + overlapHigh) / 2.0
+
+    // 8. Stop Loss beyond Sweep
+    val stopLoss = when (sweep) {
+        "BUY" -> sweepCandle.low
+        "SELL" -> sweepCandle.high
+        else -> return SilverBulletResult(
+            true, "WAIT", true, true,
+            true, null, null,
+            "Invalid direction"
+        )
+    }
+
+    if (!entry.isFinite() ||
+        !stopLoss.isFinite() ||
+        entry <= 0.0 ||
+        stopLoss <= 0.0 ||
+        (sweep == "BUY" && entry <= stopLoss) ||
+        (sweep == "SELL" && entry >= stopLoss)
+    ) {
+        return SilverBulletResult(
+            true, "WAIT", true, true,
+            true, null, null,
+            "Invalid entry or stop loss"
+        )
+    }
+
+    return SilverBulletResult(
+        activeWindow = true,
+        signal = sweep,
+        liquiditySweep = true,
+        displacement = true,
+        fvg = true,
+        entry = entry,
+        stopLoss = stopLoss,
+        reason = "Silver Bullet confirmed: FVG + OTE overlap"
+    )
+}
+
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -129,16 +936,26 @@ private suspend fun getLivePrice(): Double =
                 "Bybit returned empty ticker list"
             }
 
-            val price = list
-                .getJSONObject(0)
-                .getString("lastPrice")
-                .toDouble()
+            val ticker = list.getJSONObject(0)
 
-            check(price.isFinite() && price > 0.0) {
-                "Invalid gold price: $price"
-            }
+check(ticker.optString("symbol") == "XAUUSDT") {
+    "Unexpected ticker symbol"
+}
 
-            price
+val priceText = ticker.optString("lastPrice")
+
+check(priceText.isNotBlank()) {
+    "Bybit returned empty lastPrice"
+}
+
+val price = priceText.toDoubleOrNull()
+    ?: throw Exception("Invalid lastPrice format")
+
+check(price.isFinite() && price > 0.0) {
+    "Invalid gold price: $price"
+}
+
+price
 
         } finally {
             connection.disconnect()
@@ -385,7 +1202,7 @@ private suspend fun getCachedMarketChangePercent(
         }
     }
 
-    
+
     val value = try {
         getMarketChangePercent(symbol)
     } catch (e: Exception) {
@@ -399,7 +1216,111 @@ private suspend fun getCachedMarketChangePercent(
 
     return value
 }
+private var previousDayLevelsCache: PreviousDayLevels? = null
+private var previousDayLevelsCacheTime = 0L
 
+private const val PDH_PDL_CACHE_DURATION = 300_000L
+private suspend fun fetchPreviousDayLevels(): PreviousDayLevels =
+    withContext(Dispatchers.IO) {
+
+        val url = URL(
+            "https://api.bybit.com/v5/market/kline" +
+                "?category=linear&symbol=XAUUSDT" +
+                "&interval=D&limit=3"
+        )
+
+        val connection =
+            url.openConnection() as HttpURLConnection
+
+        connection.connectTimeout = 15000
+        connection.readTimeout = 15000
+
+        val response = try {
+            check(
+                connection.responseCode ==
+                    HttpURLConnection.HTTP_OK
+            ) {
+                "Bybit PDH/PDL HTTP error"
+            }
+
+            connection.inputStream.bufferedReader().use {
+                it.readText()
+            }
+        } finally {
+            connection.disconnect()
+        }
+
+        val json = JSONObject(response)
+
+        check(json.getInt("retCode") == 0) {
+            "Bybit PDH/PDL error: ${json.optString("retMsg")}"
+        }
+
+        val array = json.getJSONObject("result")
+            .getJSONArray("list")
+
+        val now = System.currentTimeMillis()
+        val dayMillis = 24L * 60 * 60 * 1000
+
+        val completed = (0 until array.length())
+            .map { array.getJSONArray(it) }
+            .filter { candle ->
+                val start = candle.getString(0).toLong()
+                start + dayMillis <= now
+            }
+            .sortedByDescending {
+                it.getString(0).toLong()
+            }
+
+        check(completed.isNotEmpty()) {
+            "No completed daily candle for PDH/PDL"
+        }
+
+        val previous = completed.first()
+
+        val high = previous.getString(2).toDouble()
+        val low = previous.getString(3).toDouble()
+
+        check(
+            high.isFinite() &&
+            low.isFinite() &&
+            high > 0.0 &&
+            low > 0.0 &&
+            high > low
+        ) {
+            "Invalid PDH/PDL values"
+        }
+
+        PreviousDayLevels(
+            pdh = high,
+            pdl = low
+        )
+    }
+private suspend fun getPreviousDayLevels(): PreviousDayLevels {
+    val now = System.currentTimeMillis()
+
+    synchronized(marketChangeCache) {
+        val cached = previousDayLevelsCache
+
+        if (
+            cached != null &&
+            now - previousDayLevelsCacheTime <
+                PDH_PDL_CACHE_DURATION
+        ) {
+            return cached
+        }
+    }
+
+    val freshLevels = fetchPreviousDayLevels()
+
+    synchronized(marketChangeCache) {
+        previousDayLevelsCache = freshLevels
+        previousDayLevelsCacheTime =
+            System.currentTimeMillis()
+    }
+
+    return freshLevels
+}
 private suspend fun getAnalysis(
     frame: String,
     news: List<EconomicNews>
@@ -426,13 +1347,19 @@ private suspend fun getAnalysis(
         connection.connectTimeout = 15000
         connection.readTimeout = 15000
 
-        val response = try {
-            connection.inputStream.bufferedReader().use {
-                it.readText()
-            }
-        } finally {
-            connection.disconnect()
-        }
+       val response = try {
+    val responseCode = connection.responseCode
+
+    check(responseCode == HttpURLConnection.HTTP_OK) {
+        "Bybit HTTP error: $responseCode"
+    }
+
+    connection.inputStream.bufferedReader().use {
+        it.readText()
+    }
+} finally {
+    connection.disconnect()
+}
 
         val json = JSONObject(response)
 
@@ -458,13 +1385,20 @@ val candles = mutableListOf<Candle>()
 for (i in array.length() - 1 downTo 0) {
 
     val c = array.getJSONArray(i)
+require(c.length() >= 5) {
+    "Incomplete candle data"
+}
+   val candleTime = c.getString(0).toLong()
 
-    val candleTime = c.getString(0).toLong()
+// Проверка временной метки
+if (candleTime <= 0L || candleTime > now) {
+    continue
+}
 
-    // Пропускаем незакрытую свечу
-    if (candleTime + intervalMillis > now) {
-        continue
-    }
+// Пропускаем незакрытую свечу
+if (candleTime + intervalMillis > now) {
+    continue
+}
 
     candles.add(
         Candle(
@@ -480,7 +1414,13 @@ for (i in array.length() - 1 downTo 0) {
 require(candles.size >= 201) {
     "Not enough closed historical candles"
 }
-
+require(
+    candles.zipWithNext().all { (previous, current) ->
+        current.time > previous.time
+    }
+) {
+    "Duplicated or unordered candles"
+}
 require(candles.all { candle ->
     candle.open.isFinite() &&
     candle.high.isFinite() &&
@@ -598,9 +1538,14 @@ require(
 }
 
 require(
-    highs.all { it.isFinite() } &&
-    lows.all { it.isFinite() } &&
-    closes.all { it.isFinite() }
+    highs.all { it.isFinite() && it > 0.0 } &&
+    lows.all { it.isFinite() && it > 0.0 } &&
+    closes.all { it.isFinite() && it > 0.0 } &&
+    highs.indices.all { i ->
+        highs[i] >= lows[i] &&
+        highs[i] >= closes[i] &&
+        lows[i] <= closes[i]
+    }
 ) {
     "Invalid OHLC values"
 }
@@ -621,7 +1566,11 @@ require(
                 value = (value * (period - 1) + trueRanges[i]) / period
             }
 
-            return value
+           require(value.isFinite() && value > 0.0) {
+    "Invalid ATR result"
+}
+
+return value
         }
       fun macdHistogram(): Double {
 
@@ -654,11 +1603,19 @@ require(
 
         var ema = values.take(period).average()
 
-        result[period - 1] = ema
+require(ema.isFinite()) {
+    "Invalid initial EMA"
+}
+
+result[period - 1] = ema
 
         for (i in period until values.size) {
             ema = values[i] * multiplier +
-                ema * (1.0 - multiplier)
+    ema * (1.0 - multiplier)
+
+require(ema.isFinite()) {
+    "Invalid EMA calculation"
+}
 
             result[i] = ema
         }
@@ -698,6 +1655,49 @@ require(
     else -> "NEUTRAL"
 }
         val atrValue = atr()
+
+val previousDayLevels = if (frame == "M15") {
+    try {
+        getPreviousDayLevels()
+    } catch (e: Exception) {
+        null
+    }
+} else {
+    null
+}
+
+val turtleSoupResult = if (previousDayLevels != null) {
+    detectTurtleSoup(
+        candles = candles,
+        pdh = previousDayLevels.pdh,
+        pdl = previousDayLevels.pdl,
+        atr = atrValue
+    )
+} else {
+    TurtleSoupResult(
+        signal = "WAIT",
+        pdh = null,
+        pdl = null,
+        liquiditySweep = false,
+        reason = "Previous day levels unavailable"
+    )
+}
+
+val silverBulletResult =
+    if (frame == "M15") {
+        calculateSilverBullet(candles, atrValue)
+    } else {
+        SilverBulletResult(
+            activeWindow = false,
+            signal = "WAIT",
+            liquiditySweep = false,
+            displacement = false,
+            fvg = false,
+            entry = null,
+            stopLoss = null,
+            reason = "Silver Bullet is available on M15 only"
+        )
+    }
         val macd = macdHistogram()
 
         val periodHigh = highs.takeLast(20).maxOrNull()!!
@@ -714,11 +1714,16 @@ require(
         val lowerBand = middle - 2 * deviation
 
         val stochastic = if (periodHigh == periodLow) {
-            50.0
-        } else {
-            (price - periodLow) /
-                (periodHigh - periodLow) * 100
-        }
+    50.0
+} else {
+    ((price - periodLow) /
+        (periodHigh - periodLow) * 100.0)
+        .coerceIn(0.0, 100.0)
+}
+
+require(stochastic.isFinite()) {
+    "Invalid Stochastic value"
+}
 val period = 14
 
 var smoothedTR = 0.0
@@ -766,7 +1771,7 @@ fun calculateDx(): Double {
 
 val dxValues = mutableListOf<Double>()
 
-// Первое значение DX на основе начальных 14 периодов
+// Начальное значение DX
 dxValues.add(calculateDx())
 
 for (i in period + 1 until closes.size) {
@@ -806,14 +1811,23 @@ require(dxValues.size >= period) {
     "Not enough DX values for ADX"
 }
 
+// Начальный ADX — среднее первых 14 значений DX
 var adx = dxValues.take(period).average()
 
+// Последующее сглаживание Уайлдера
 for (i in period until dxValues.size) {
     adx = (adx * (period - 1) + dxValues[i]) / period
 }
 
-require(adx.isFinite()) {
-    "Invalid ADX result"
+require(
+    adx.isFinite() &&
+    adx in 0.0..100.0 &&
+    positiveDI.isFinite() &&
+    negativeDI.isFinite() &&
+    positiveDI in 0.0..100.0 &&
+    negativeDI in 0.0..100.0
+) {
+    "Invalid ADX or DI values"
 }
 
 var buy = 0
@@ -837,17 +1851,12 @@ if (rsiValue >= 55 && rsiValue < 70) {
     sell++
 }
 
-        if (price > ema9) buy++
-else if (price < ema9) sell++
-
-if (price > ema21) buy++
-else if (price < ema21) sell++
-
-if (price > ema50) buy++
-else if (price < ema50) sell++
-
-if (price > ema200) buy++
-else if (price < ema200) sell++
+// EMA direction: one vote instead of four
+if (ema9 > ema21) {
+    buy++
+} else if (ema9 < ema21) {
+    sell++
+}
 
         if (price > middle && price < upperBand) {
     buy++
@@ -861,11 +1870,7 @@ else if (price < ema200) sell++
     sell++
 }
 
-        if (adx < 20) {
-            buy = min(buy, 5)
-            sell = min(sell, 5)
-        }
-        val dxyChange = try {
+                val dxyChange = try {
             getCachedMarketChangePercent("DX-Y.NYB")
         } catch (e: Exception) {
             null
@@ -888,6 +1893,26 @@ else if (price < ema200) sell++
             if (wtiChange >= 0.30) buy++
             else if (wtiChange <= -0.30) sell++
         }
+        // Silver Bullet confirmation (M15 only)
+if (silverBulletResult.activeWindow &&
+    silverBulletResult.liquiditySweep &&
+    silverBulletResult.displacement &&
+    silverBulletResult.fvg
+) {
+    when (silverBulletResult.signal) {
+        "BUY" -> buy++
+        "SELL" -> sell++
+    }
+}
+// Turtle Soup confirmation (M15 only)
+if (frame == "M15" &&
+    turtleSoupResult.liquiditySweep
+) {
+    when (turtleSoupResult.signal) {
+        "BUY" -> buy++
+        "SELL" -> sell++
+    }
+}
     val newsImpactScore = news
     .filter { isRecentNews(it.date) }
     .fold(0) { total, item ->
@@ -943,10 +1968,8 @@ val baseScore = if (totalVotes > 0) {
 }
 
 val adxFactor = when {
-    adx < 20 -> 0.6
     adx < 25 -> 0.8
-    adx <= 40 -> 1.0
-    else -> 0.9
+    else -> 1.0
 }
 
 val score = if (signal == "WAIT") {
@@ -978,22 +2001,26 @@ val score = if (signal == "WAIT") {
             else -> entry
         }
 
-        Analysis(
-    price = price,
-    signal = signal,
-    score = score,
-    newsImpactScore = newsImpactScore,
-    entry = entry,
+                Analysis(
+            price = price,
+            signal = signal,
+            score = score,
+            newsImpactScore = newsImpactScore,
+            entry = entry,
             sl = sl,
             tp1 = tp1,
             tp2 = tp2,
             mainTrend = mainTrend,
             atr = atrValue,
             details = "RSI %.1f | MACD %.3f | ADX %.1f".format(
-    rsiValue, macd, adx
-),
-dxyChange = dxyChange,
-wtiChange = wtiChange
+                rsiValue, macd, adx
+            ),
+            dxyChange = dxyChange,
+            wtiChange = wtiChange,
+            turtleSoupSignal = turtleSoupResult.signal,
+            turtleSoupEntry = turtleSoupResult.entry,
+            turtleSoupStopLoss = turtleSoupResult.stopLoss,
+            turtleSoupReason = turtleSoupResult.reason
         )
     }
 private suspend fun getMultiTimeframeAnalysis(
@@ -1010,12 +2037,21 @@ private suspend fun getMultiTimeframeAnalysis(
 
     return results
 }
-        
+
 private fun getConfirmedSignal(
     results: List<TimeframeResult>
 ): String {
 
-    if (results.size != 4) return "WAIT"
+    if (
+        results.size != 4 ||
+        results.map { it.timeframe }.toSet() !=
+            setOf("M15", "H1", "H4", "D1") ||
+        results.any {
+            it.signal !in listOf("BUY", "SELL", "WAIT")
+        }
+    ) {
+        return "WAIT"
+    }
 
     val h4 = results.find { it.timeframe == "H4" }?.signal
     val d1 = results.find { it.timeframe == "D1" }?.signal
@@ -1035,9 +2071,15 @@ private fun getSignalQuality(
     signal: String
 ): String {
 
-    if (signal == "WAIT" || results.size != 4) {
-        return "WEAK"
-    }
+   if (
+    signal !in listOf("BUY", "SELL") ||
+    results.size != 4 ||
+    results.map { it.timeframe }.toSet() !=
+    setOf("M15", "H1", "H4", "D1") ||
+    results.any { it.score !in 0..100 }
+) {
+    return "WEAK"
+}
 
     val matchingResults = results.filter {
         it.signal == signal
@@ -1094,8 +2136,30 @@ private fun calculateTradeLevels(
         else -> entry
     }
 
-    return TradeLevels(entry, sl, tp1, tp2)
+   require(
+    sl.isFinite() &&
+    tp1.isFinite() &&
+    tp2.isFinite() &&
+    sl > 0.0 &&
+    tp1 > 0.0 &&
+    tp2 > 0.0
+) {
+    "Invalid calculated trade levels"
 }
+
+require(
+    when (signal) {
+        "BUY" -> sl < entry && tp1 > entry && tp2 > tp1
+        "SELL" -> sl > entry && tp1 < entry && tp2 < tp1
+        else -> true
+    }
+) {
+    "Incorrect trade level direction"
+}
+
+return TradeLevels(entry, sl, tp1, tp2)
+}
+
 private fun calculateRiskReward(
     levels: TradeLevels,
     signal: String
@@ -1113,17 +2177,31 @@ private fun calculateRiskReward(
         levels.tp1 - levels.entry
     )
 
-    if (risk <= 0.0 || reward <= 0.0) {
-        return 0.0
-    }
+    if (
+    !risk.isFinite() ||
+    !reward.isFinite() ||
+    risk <= 0.0 ||
+    reward <= 0.0
+) {
+    return 0.0
+}
 
-    return reward / risk
+val ratio = reward / risk
+
+return if (ratio.isFinite()) {
+    ratio
+} else {
+    0.0
+}
 }
 @Composable
 fun GoldScreen() {
 
     var timeframe by remember { mutableStateOf("H1") }
     var analysis by remember { mutableStateOf<Analysis?>(null) }
+    var lastAnalysisUpdate by remember {
+    mutableStateOf(0L)
+}
     var confirmedSignal by remember {
     mutableStateOf("WAIT")
 }
@@ -1131,30 +2209,57 @@ fun GoldScreen() {
     mutableStateOf<List<TimeframeResult>>(emptyList())
 }
     var livePrice by remember { mutableStateOf<Double?>(null) }
-
+var isPriceFresh by remember {
+    mutableStateOf(false)
+}
     var analysisError by remember { mutableStateOf("") }
     var tickerError by remember { mutableStateOf("") }
 
     var loading by remember { mutableStateOf(true) }
     var isRunning by remember { mutableStateOf(true) }
+LaunchedEffect(isRunning, lastAnalysisUpdate) {
+    while (isRunning) {
+        delay(1000)
 
+        if (
+            lastAnalysisUpdate > 0L &&
+            System.currentTimeMillis() - lastAnalysisUpdate > 60000L
+        ) {
+            confirmedSignal = "WAIT"
+            timeframeResults = emptyList()
+            analysis = null
+        }
+    }
+}
     var connectionStatus by remember { mutableStateOf("CONNECTING") }
     var lastUpdate by remember { mutableStateOf("--:--:--") }
     var economicNews by remember { mutableStateOf<List<EconomicNews>>(emptyList()) }
+val isAnalysisFresh =
+    lastAnalysisUpdate > 0L &&
+    System.currentTimeMillis() - lastAnalysisUpdate <= 60000L
+
+val effectiveSignal =
+    if (isRunning && isPriceFresh && isAnalysisFresh) {
+        confirmedSignal
+    } else {
+        "WAIT"
+    }
 val currentPrice = livePrice
 val currentAtr = analysis?.atr
 val signalQuality = getSignalQuality(
     timeframeResults,
-    confirmedSignal
+    effectiveSignal
 )
 val tradeLevels = if (
-    confirmedSignal != "WAIT" &&
+    effectiveSignal != "WAIT" &&
     signalQuality != "WEAK" &&
+    isPriceFresh &&
+    isAnalysisFresh &&
     currentPrice != null &&
     currentAtr != null
 ) {
     calculateTradeLevels(
-        confirmedSignal,
+    effectiveSignal,
         currentPrice,
         currentAtr
     )
@@ -1162,16 +2267,21 @@ val tradeLevels = if (
     null
 }
 val riskReward = tradeLevels?.let {
-    calculateRiskReward(it, confirmedSignal)
+    calculateRiskReward(it, effectiveSignal)
 }
-val averageTimeframeScore = if (confirmedSignal != "WAIT") {
-    timeframeResults
-        .filter { it.signal == confirmedSignal }
-        .map { it.score }
-        .average()
-} else {
-    0.0
-}
+val matchingScores = timeframeResults
+    .filter { it.signal == effectiveSignal }
+    .map { it.score }
+
+val averageTimeframeScore =
+    if (
+        effectiveSignal != "WAIT" &&
+        matchingScores.isNotEmpty()
+    ) {
+        matchingScores.average()
+    } else {
+        0.0
+    }
 val approvedTradeLevels = if (
     riskReward != null &&
     riskReward >= 1.3 &&
@@ -1192,70 +2302,83 @@ val approvedTradeLevels = if (
         }
     }
 
-    LaunchedEffect(isRunning, timeframe) {
+    // LIVE PRICE: независимое обновление каждые 2 секунды
+LaunchedEffect(isRunning) {
 
-        if (isRunning) {
+    if (isRunning) {
 
-            connectionStatus = "CONNECTING"
+        connectionStatus = "CONNECTING"
 
-            coroutineScope {
+        while (true) {
+            try {
+                livePrice = getLivePrice()
+isPriceFresh = true
+connectionStatus = "LIVE"
+tickerError = ""
 
-                // LIVE PRICE: обновление каждые 2 секунды
-                launch {
-                    while (true) {
-                        try {
-                            livePrice = getLivePrice()
-                            connectionStatus = "LIVE"
-                            tickerError = ""
+                lastUpdate = SimpleDateFormat(
+                    "HH:mm:ss",
+                    Locale.getDefault()
+                ).format(Date())
 
-                            lastUpdate = SimpleDateFormat(
-                                "HH:mm:ss",
-                                Locale.getDefault()
-                            ).format(Date())
-
-                        } catch (e: Exception) {
-                            connectionStatus = "OFFLINE"
-                            tickerError = e.message ?: "Connection error"
-                        }
-
-                        loading = false
-                        delay(2000)
-                    }
-                }
-
-                // TECHNICAL ANALYSIS: обновление каждые 15 секунд
-                launch {
-                    while (true) {
-                        try {
-                           val allAnalyses = getMultiTimeframeAnalysis(economicNews)
-
-analysis = allAnalyses[timeframe]
-    ?: error("Selected timeframe analysis unavailable")
-
-timeframeResults = listOf("M15", "H1", "H4", "D1").map { frame ->
-    val result = allAnalyses[frame]
-        ?: error("Missing analysis for $frame")
-
-    TimeframeResult(
-        timeframe = frame,
-        signal = result.signal,
-        score = result.score
-    )
+            } catch (e: Exception) {
+    isPriceFresh = false
+    connectionStatus = "OFFLINE"
+    tickerError = e.message ?: "Connection error"
 }
 
-confirmedSignal = getConfirmedSignal(timeframeResults)
-analysisError = ""
-                        } catch (e: Exception) {
-                            analysisError = e.message ?: "Analysis error"
-                        }
-
-                        loading = false
-                        delay(15000)
-                    }
-                }
-            }
+            loading = false
+            delay(2000)
         }
     }
+}
+
+// TECHNICAL ANALYSIS: обновление каждые 15 секунд
+LaunchedEffect(isRunning, timeframe) {
+
+    if (isRunning) {
+
+        while (true) {
+            try {
+                val allAnalyses =
+                    getMultiTimeframeAnalysis(economicNews)
+
+                analysis = allAnalyses[timeframe]
+                    ?: error("Selected timeframe analysis unavailable")
+
+                timeframeResults =
+                    listOf("M15", "H1", "H4", "D1").map { frame ->
+
+                        val result = allAnalyses[frame]
+                            ?: error("Missing analysis for $frame")
+
+                        TimeframeResult(
+                            timeframe = frame,
+                            signal = result.signal,
+                            score = result.score
+                        )
+                    }
+
+                confirmedSignal =
+    getConfirmedSignal(timeframeResults)
+
+lastAnalysisUpdate = System.currentTimeMillis()
+analysisError = ""
+
+            } catch (e: Exception) {
+    confirmedSignal = "WAIT"
+    timeframeResults = emptyList()
+    analysis = null
+    lastAnalysisUpdate = 0L
+
+    analysisError = e.message ?: "Analysis error"
+}
+
+            loading = false
+            delay(15000)
+        }
+    }
+}
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -1280,63 +2403,6 @@ analysisError = ""
                 color = Grey
             )
 
-            Spacer(Modifier.height(20.dp))
-
-            Text("LIVE PRICE", color = Grey)
-
-            Text(
-                livePrice?.let { "%.2f".format(it) }
-                    ?: if (loading) "Loading..." else "--",
-                color = Gold,
-                fontSize = 36.sp,
-                fontWeight = FontWeight.Bold
-            )
-
-            Spacer(Modifier.height(10.dp))
-
-            Text(
-                "STATUS: " +
-                    if (!isRunning) "STOPPED" else connectionStatus,
-                color = when {
-                    !isRunning -> Color.Yellow
-                    connectionStatus == "LIVE" -> Color.Green
-                    else -> Color.Red
-                },
-                fontWeight = FontWeight.Bold
-            )
-
-            Text(
-                "LAST UPDATE: $lastUpdate",
-                color = Grey,
-                fontSize = 12.sp
-            )
-
-            Spacer(Modifier.height(20.dp))
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-
-                Button(
-                    onClick = { isRunning = true },
-                    enabled = !isRunning,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFF2E7D32)
-                    )
-                ) {
-                    Text("START")
-                }
-
-                Button(
-                    onClick = { isRunning = false },
-                    enabled = isRunning,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFFC62828)
-                    )
-                ) {
-                    Text("STOP")
-                }
-            }
 
             Spacer(Modifier.height(20.dp))
 
@@ -1377,7 +2443,13 @@ analysisError = ""
                     Text("ANALYSIS SIGNAL", color = Grey)
 
                     Text(
-                        "MAIN TREND: ${analysis?.mainTrend ?: "UNKNOWN"}",
+                       "MAIN TREND: ${
+    if (isRunning && isAnalysisFresh) {
+        analysis?.mainTrend ?: "UNKNOWN"
+    } else {
+        "UNKNOWN"
+    }
+}",
                         color = when (analysis?.mainTrend) {
                             "BULLISH" -> Color(0xFF4CAF50)
                             "BEARISH" -> Color.Red
@@ -1388,8 +2460,8 @@ analysisError = ""
                     )
 
                     Text(
-                        confirmedSignal,
-                        color = when (confirmedSignal) {
+                        effectiveSignal,
+color = when (effectiveSignal) {
                             "BUY" -> Color(0xFF4CAF50)
                             "SELL" -> Color.Red
                             else -> Gold
@@ -1399,7 +2471,9 @@ analysisError = ""
                     )
 
                     Text(
-                        "Signal strength: ${analysis?.score ?: 0}%",
+                        "Signal strength: ${
+    if (effectiveSignal == "WAIT") 0 else analysis?.score ?: 0
+}%",
                         color = Grey
                     )
                     Text(
@@ -1464,7 +2538,10 @@ timeframeResults.forEach { result ->
 Info("Stop Loss", approvedTradeLevels?.sl)
 Info("Take Profit 1", approvedTradeLevels?.tp1)
 Info("Take Profit 2", approvedTradeLevels?.tp2)
-Info("Risk / Reward", riskReward)
+Info(
+    "Risk / Reward",
+    if (approvedTradeLevels != null) riskReward else null
+)
                     Spacer(Modifier.height(12.dp))
 
                     Text(
@@ -1492,7 +2569,145 @@ Info("Risk / Reward", riskReward)
                     }
                 }
             }
+            // TURTLE SOUP CARD
 
+            Spacer(Modifier.height(20.dp))
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = Panel
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp)
+                ) {
+
+                    Text(
+                        "TURTLE SOUP SETUP",
+                        color = Gold,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+
+                    if (timeframe != "M15") {
+
+                        Text(
+                            "Available only on M15 timeframe",
+                            color = Grey
+                        )
+
+                    } else if (!isRunning || !isAnalysisFresh || analysis == null) {
+
+                        Text(
+                            "Waiting for fresh analysis",
+                            color = Grey
+                        )
+
+                    } else {
+
+                        val ts = analysis!!
+
+                        Text(
+                            "SIGNAL: ${ts.turtleSoupSignal}",
+                            color = when (ts.turtleSoupSignal) {
+                                "BUY" -> Color(0xFF4CAF50)
+                                "SELL" -> Color.Red
+                                else -> Gold
+                            },
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+
+                        Spacer(Modifier.height(10.dp))
+
+                        Text(
+                            "Entry: ${
+                                ts.turtleSoupEntry?.let {
+                                    "%.2f".format(it)
+                                } ?: "--"
+                            }",
+                            color = Color.White
+                        )
+
+                        Text(
+                            "Stop Loss: ${
+                                ts.turtleSoupStopLoss?.let {
+                                    "%.2f".format(it)
+                                } ?: "--"
+                            }",
+                            color = Color.White
+                        )
+
+                        Spacer(Modifier.height(8.dp))
+
+                        Text(
+                            ts.turtleSoupReason,
+                            color = Grey,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(20.dp))
+
+            Text("LIVE PRICE", color = Grey)
+
+            Text(
+                livePrice?.let { "%.2f".format(it) }
+                    ?: if (loading) "Loading..." else "--",
+                color = Gold,
+                fontSize = 36.sp,
+                fontWeight = FontWeight.Bold
+            )
+
+            Spacer(Modifier.height(10.dp))
+
+            Text(
+                "STATUS: " +
+                    if (!isRunning) "STOPPED" else connectionStatus,
+                color = when {
+                    !isRunning -> Color.Yellow
+                    connectionStatus == "LIVE" -> Color.Green
+                    else -> Color.Red
+                },
+                fontWeight = FontWeight.Bold
+            )
+
+            Text(
+                "LAST UPDATE: $lastUpdate",
+                color = Grey,
+                fontSize = 12.sp
+            )
+
+            Spacer(Modifier.height(20.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+
+                Button(
+                    onClick = { isRunning = true },
+                    enabled = !isRunning,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF2E7D32)
+                    )
+                ) {
+                    Text("START")
+                }
+
+                Button(
+                    onClick = { isRunning = false },
+                    enabled = isRunning,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFC62828)
+                    )
+                ) {
+                    Text("STOP")
+                }
+            }
             Spacer(Modifier.height(20.dp))
 
             Card(
@@ -1529,11 +2744,12 @@ Info("Risk / Reward", riskReward)
                             )
                             Text(
                                 item.impact,
-                                color = if (item.impact == "HIGH RISK") {
-                                    Color(0xFFFF9800)
-                                } else {
-                                    Grey
-                                },
+                               color = when (item.impact) {
+    "BUY BIAS" -> Color(0xFF00C853)
+    "SELL BIAS" -> Color(0xFFF44336)
+    "HIGH RISK" -> Color(0xFFFF9800)
+    else -> Grey
+},
                                 fontSize = 12.sp
                             )
                             Spacer(Modifier.height(12.dp))
@@ -1541,9 +2757,6 @@ Info("Risk / Reward", riskReward)
                     }
                 }
             }
-
-            Spacer(Modifier.height(20.dp))
-
             Text(
                 "Technical analysis only • No automatic trading",
                 color = Grey,
@@ -1552,7 +2765,6 @@ Info("Risk / Reward", riskReward)
         }
     }
 }
-
 
 @Composable
 private fun Info(label: String, value: Double?) {
