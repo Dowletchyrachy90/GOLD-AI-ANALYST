@@ -413,16 +413,19 @@ private fun calculateOTE(
     direction: String
 ): OTEResult {
 
-    if (candles.size < 20) {
-        return OTEResult(
-            false, direction,
-            0.0, 0.0, null,
-            "Not enough candles"
-        )
+    val scanBars = 40
+
+    if (direction != "BUY" && direction != "SELL") {
+        return OTEResult(false, direction, 0.0, 0.0, null, "Invalid direction")
     }
 
-    val recent = candles.takeLast(20)
-if (recent.any { candle ->
+    if (candles.size < 7) {
+        return OTEResult(false, direction, 0.0, 0.0, null, "Not enough candles for confirmed pivots")
+    }
+
+    val recent = candles.takeLast(scanBars)
+
+    if (recent.any { candle ->
         !candle.open.isFinite() ||
         !candle.high.isFinite() ||
         !candle.low.isFinite() ||
@@ -433,101 +436,89 @@ if (recent.any { candle ->
         candle.open > candle.high ||
         candle.close < candle.low ||
         candle.close > candle.high
+    }) {
+        return OTEResult(false, direction, 0.0, 0.0, null, "Invalid candle data")
     }
-) {
-    return OTEResult(
-        false, direction,
-        0.0, 0.0, null,
-        "Invalid candle data"
-    )
-}
-    val swingHighIndex =
-        recent.indices.maxByOrNull {
-            recent[it].high
+
+    val pivotHighs = mutableListOf<Int>()
+    val pivotLows = mutableListOf<Int>()
+
+    for (i in 2 until recent.size - 2) {
+        val isPivotHigh = (1..2).all { offset ->
+            recent[i].high > recent[i - offset].high &&
+            recent[i].high > recent[i + offset].high
+        }
+
+        val isPivotLow = (1..2).all { offset ->
+            recent[i].low < recent[i - offset].low &&
+            recent[i].low < recent[i + offset].low
+        }
+
+        if (isPivotHigh) pivotHighs.add(i)
+        if (isPivotLow) pivotLows.add(i)
+    }
+
+    val swingHighIndex: Int
+    val swingLowIndex: Int
+
+    if (direction == "BUY") {
+        swingHighIndex = pivotHighs.lastOrNull { highIndex ->
+            pivotLows.any { lowIndex -> lowIndex < highIndex }
         } ?: return OTEResult(
-            false, direction,
-            0.0, 0.0, null,
-            "Swing High not found"
+            false, direction, 0.0, 0.0, null,
+            "Confirmed bullish impulse not found"
         )
 
-    val swingLowIndex =
-        recent.indices.minByOrNull {
-            recent[it].low
+        swingLowIndex = pivotLows.last { it < swingHighIndex }
+
+    } else {
+        swingLowIndex = pivotLows.lastOrNull { lowIndex ->
+            pivotHighs.any { highIndex -> highIndex < lowIndex }
         } ?: return OTEResult(
-            false, direction,
-            0.0, 0.0, null,
-            "Swing Low not found"
+            false, direction, 0.0, 0.0, null,
+            "Confirmed bearish impulse not found"
         )
+
+        swingHighIndex = pivotHighs.last { it < swingLowIndex }
+    }
 
     val swingHigh = recent[swingHighIndex].high
     val swingLow = recent[swingLowIndex].low
-
     val range = swingHigh - swingLow
 
     if (!range.isFinite() || range <= 0.0) {
-        return OTEResult(
-            false, direction,
-            0.0, 0.0, null,
-            "Invalid swing range"
-        )
+        return OTEResult(false, direction, 0.0, 0.0, null, "Invalid swing range")
     }
 
     val zoneLow: Double
     val zoneHigh: Double
 
     when (direction) {
-
         "BUY" -> {
-            if (swingLowIndex >= swingHighIndex) {
-                return OTEResult(
-                    false, direction,
-                    0.0, 0.0, null,
-                    "Invalid bullish impulse"
-                )
-            }
-
             zoneLow = swingHigh - range * 0.79
             zoneHigh = swingHigh - range * 0.62
         }
 
         "SELL" -> {
-            if (swingHighIndex >= swingLowIndex) {
-                return OTEResult(
-                    false, direction,
-                    0.0, 0.0, null,
-                    "Invalid bearish impulse"
-                )
-            }
-
             zoneLow = swingLow + range * 0.62
             zoneHigh = swingLow + range * 0.79
         }
 
         else -> {
-            return OTEResult(
-                false, direction,
-                0.0, 0.0, null,
-                "Invalid direction"
-            )
+            return OTEResult(false, direction, 0.0, 0.0, null, "Invalid direction")
         }
     }
 
     val price = candles.last().close
 
-if (!price.isFinite() || price <= 0.0 ||
-    !zoneLow.isFinite() || !zoneHigh.isFinite() ||
-    zoneLow <= 0.0 || zoneHigh <= zoneLow
-) {
-    return OTEResult(
-        false, direction,
-        0.0, 0.0, null,
-        "Invalid OTE price or zone"
-    )
-}
+    if (!price.isFinite() || price <= 0.0 ||
+        !zoneLow.isFinite() || !zoneHigh.isFinite() ||
+        zoneLow <= 0.0 || zoneHigh <= zoneLow
+    ) {
+        return OTEResult(false, direction, 0.0, 0.0, null, "Invalid OTE price or zone")
+    }
 
-    val valid =
-        price >= zoneLow &&
-        price <= zoneHigh
+    val valid = price >= zoneLow && price <= zoneHigh
 
     return OTEResult(
         valid = valid,
@@ -535,13 +526,10 @@ if (!price.isFinite() || price <= 0.0 ||
         zoneLow = zoneLow,
         zoneHigh = zoneHigh,
         entry = if (valid) price else null,
-        reason = if (valid) {
-            "Confirmed OTE impulse zone"
-        } else {
-            "Price outside OTE zone"
-        }
+        reason = if (valid) "Confirmed OTE impulse zone" else "Price outside OTE zone"
     )
 }
+
 data class MarketStructureResult(
     val signal: String,
     val bullishMSS: Boolean,
