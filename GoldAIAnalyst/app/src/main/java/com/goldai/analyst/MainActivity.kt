@@ -198,13 +198,16 @@ private fun detectTurtleSoup(
 }
 private fun isSilverBulletWindow(timestamp: Long): Boolean {
     val zone = java.time.ZoneId.of("America/New_York")
-    val time = java.time.Instant.ofEpochMilli(timestamp)
+
+    // M15 candle closing time
+    val closeTime = java.time.Instant
+        .ofEpochMilli(timestamp + 15L * 60L * 1000L)
         .atZone(zone)
 
-    val minutes = time.hour * 60 + time.minute
+    val minutes = closeTime.hour * 60 + closeTime.minute
 
     return (minutes >= 180 && minutes < 240) ||
-           (minutes >= 600 && minutes < 660)
+       (minutes >= 600 && minutes < 660)
 }
 
 
@@ -747,7 +750,7 @@ private fun calculateSilverBullet(
     val fvg = smartFVG.detected && smartFVG.strong
 
     // 4. Market Structure
-   val marketStructure = detectMarketStructure(candles.dropLast(1))
+   val marketStructure = detectMarketStructure(candles)
 
 val mssConfirmed = when (sweep) {
     "BUY" -> marketStructure.bullishMSS
