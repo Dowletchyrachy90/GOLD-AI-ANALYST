@@ -466,19 +466,30 @@ private fun calculateOTE(
     direction: String
 ): OTEResult {
 
-    val scanBars = 40
-
     if (direction != "BUY" && direction != "SELL") {
-        return OTEResult(false, direction, 0.0, 0.0, null, "Invalid direction")
+        return OTEResult(
+            false, direction, 0.0, 0.0, null,
+            "Invalid direction"
+        )
     }
 
-    if (candles.size < 7) {
-        return OTEResult(false, direction, 0.0, 0.0, null, "Not enough candles for confirmed pivots")
+    if (candles.size < 3) {
+        return OTEResult(
+            false, direction, 0.0, 0.0, null,
+            "Not enough candles for Sweep-based OTE"
+        )
     }
 
-    val recent = candles.takeLast(scanBars)
+    // Sweep candle: third from the end.
+    val sweepCandle = candles[candles.size - 3]
 
-    if (recent.any { candle ->
+    // Displacement candle: second from the end.
+    val displacementCandle = candles[candles.size - 2]
+
+    // Validate Sweep and Displacement candles.
+    val setupCandles = listOf(sweepCandle, displacementCandle)
+
+    if (setupCandles.any { candle ->
         !candle.open.isFinite() ||
         !candle.high.isFinite() ||
         !candle.low.isFinite() ||
@@ -490,63 +501,65 @@ private fun calculateOTE(
         candle.close < candle.low ||
         candle.close > candle.high
     }) {
-        return OTEResult(false, direction, 0.0, 0.0, null, "Invalid candle data")
+        return OTEResult(
+            false, direction, 0.0, 0.0, null,
+            "Invalid Sweep or Displacement candle"
+        )
     }
 
-    val pivotHighs = mutableListOf<Int>()
-    val pivotLows = mutableListOf<Int>()
+    val swingHigh: Double
+    val swingLow: Double
 
-    for (i in 2 until recent.size - 2) {
-        val isPivotHigh = (1..2).all { offset ->
-            recent[i].high > recent[i - offset].high &&
-            recent[i].high > recent[i + offset].high
+    when (direction) {
+
+        "BUY" -> {
+
+            if (displacementCandle.close <= displacementCandle.open) {
+                return OTEResult(
+                    false, direction, 0.0, 0.0, null,
+                    "Bullish displacement not confirmed"
+                )
+            }
+
+            swingLow = sweepCandle.low
+            swingHigh = displacementCandle.high
         }
 
-        val isPivotLow = (1..2).all { offset ->
-            recent[i].low < recent[i - offset].low &&
-            recent[i].low < recent[i + offset].low
+        "SELL" -> {
+
+            if (displacementCandle.close >= displacementCandle.open) {
+                return OTEResult(
+                    false, direction, 0.0, 0.0, null,
+                    "Bearish displacement not confirmed"
+                )
+            }
+
+            swingHigh = sweepCandle.high
+            swingLow = displacementCandle.low
         }
 
-        if (isPivotHigh) pivotHighs.add(i)
-        if (isPivotLow) pivotLows.add(i)
+        else -> {
+            return OTEResult(
+                false, direction, 0.0, 0.0, null,
+                "Invalid direction"
+            )
+        }
     }
 
-    val swingHighIndex: Int
-    val swingLowIndex: Int
-
-    if (direction == "BUY") {
-        swingHighIndex = pivotHighs.lastOrNull { highIndex ->
-            pivotLows.any { lowIndex -> lowIndex < highIndex }
-        } ?: return OTEResult(
-            false, direction, 0.0, 0.0, null,
-            "Confirmed bullish impulse not found"
-        )
-
-        swingLowIndex = pivotLows.last { it < swingHighIndex }
-
-    } else {
-        swingLowIndex = pivotLows.lastOrNull { lowIndex ->
-            pivotHighs.any { highIndex -> highIndex < lowIndex }
-        } ?: return OTEResult(
-            false, direction, 0.0, 0.0, null,
-            "Confirmed bearish impulse not found"
-        )
-
-        swingHighIndex = pivotHighs.last { it < swingLowIndex }
-    }
-
-    val swingHigh = recent[swingHighIndex].high
-    val swingLow = recent[swingLowIndex].low
     val range = swingHigh - swingLow
 
     if (!range.isFinite() || range <= 0.0) {
-        return OTEResult(false, direction, 0.0, 0.0, null, "Invalid swing range")
+        return OTEResult(
+            false, direction, 0.0, 0.0, null,
+            "Invalid Sweep-based impulse range"
+        )
     }
 
     val zoneLow: Double
     val zoneHigh: Double
 
     when (direction) {
+
         "BUY" -> {
             zoneLow = swingHigh - range * 0.79
             zoneHigh = swingHigh - range * 0.62
@@ -558,17 +571,25 @@ private fun calculateOTE(
         }
 
         else -> {
-            return OTEResult(false, direction, 0.0, 0.0, null, "Invalid direction")
+            return OTEResult(
+                false, direction, 0.0, 0.0, null,
+                "Invalid direction"
+            )
         }
     }
 
     val price = candles.last().close
 
     if (!price.isFinite() || price <= 0.0 ||
-        !zoneLow.isFinite() || !zoneHigh.isFinite() ||
-        zoneLow <= 0.0 || zoneHigh <= zoneLow
+        !zoneLow.isFinite() ||
+        !zoneHigh.isFinite() ||
+        zoneLow <= 0.0 ||
+        zoneHigh <= zoneLow
     ) {
-        return OTEResult(false, direction, 0.0, 0.0, null, "Invalid OTE price or zone")
+        return OTEResult(
+            false, direction, 0.0, 0.0, null,
+            "Invalid OTE price or zone"
+        )
     }
 
     val valid = price >= zoneLow && price <= zoneHigh
@@ -579,10 +600,13 @@ private fun calculateOTE(
         zoneLow = zoneLow,
         zoneHigh = zoneHigh,
         entry = if (valid) price else null,
-        reason = if (valid) "Confirmed OTE impulse zone" else "Price outside OTE zone"
+        reason = if (valid) {
+            "Sweep-based OTE confirmed: 0.62-0.79"
+        } else {
+            "Price outside Sweep-based OTE zone"
+        }
     )
 }
-
 data class MarketStructureResult(
     val signal: String,
     val bullishMSS: Boolean,
@@ -911,6 +935,21 @@ val mssConfirmed = when (sweep) {
     }
 
 // 7. Intersection of FVG and OTE
+
+// Validate FVG boundaries
+if (
+    !fvgLow.isFinite() ||
+    !fvgHigh.isFinite() ||
+    fvgLow <= 0.0 ||
+    fvgHigh <= fvgLow
+) {
+    return SilverBulletResult(
+        true, "WAIT", true, true,
+        true, null, null,
+        "Invalid FVG boundaries"
+    )
+}
+
 val overlapLow = maxOf(fvgLow, ote.zoneLow)
 val overlapHigh = minOf(fvgHigh, ote.zoneHigh)
 
@@ -923,6 +962,17 @@ if (
         true, "WAIT", true, true,
         true, null, null,
         "FVG and OTE zones do not overlap"
+    )
+}
+
+// Minimum overlap width: 0.05 ATR
+val overlapWidth = overlapHigh - overlapLow
+
+if (overlapWidth < atr * 0.05) {
+    return SilverBulletResult(
+        true, "WAIT", true, true,
+        true, null, null,
+        "FVG + OTE overlap is too narrow"
     )
 }
 
@@ -2162,13 +2212,15 @@ if (ema9 > ema21) {
             if (wtiChange >= 0.30) buy++
             else if (wtiChange <= -0.30) sell++
         }
-        // Silver Bullet confirmation (M15 only)
-if (silverBulletResult.activeWindow &&
+// Silver Bullet confirmation (M15 only)
+if (frame == "M15" &&
+    silverBulletResult.activeWindow &&
     silverBulletResult.liquiditySweep &&
     silverBulletResult.displacement &&
     silverBulletResult.fvg &&
-    (silverBulletResult.signal == "BUY" ||
-     silverBulletResult.signal == "SELL")
+    silverBulletResult.entry != null &&
+    silverBulletResult.stopLoss != null &&
+    silverBulletResult.takeProfit != null
 ) {
     when (silverBulletResult.signal) {
         "BUY" -> buy++
@@ -2213,9 +2265,42 @@ val hasSellNews = news.any { item ->
 val conflictingNews = hasBuyNews && hasSellNews
 val newsVotes = newsImpactScore / 20
 val finalDifference = difference + newsVotes
+// Detect conflict between Silver Bullet and Turtle Soup
+val silverBulletDirection =
+    if (
+        frame == "M15" &&
+        silverBulletResult.activeWindow &&
+        silverBulletResult.liquiditySweep &&
+        silverBulletResult.displacement &&
+        silverBulletResult.fvg &&
+        silverBulletResult.entry != null &&
+        silverBulletResult.stopLoss != null &&
+        silverBulletResult.takeProfit != null
+    ) {
+        silverBulletResult.signal
+    } else {
+        "WAIT"
+    }
 
+val turtleSoupDirection =
+    if (
+        frame == "M15" &&
+        turtleSoupResult.liquiditySweep &&
+        turtleSoupResult.signal in listOf("BUY", "SELL")
+    ) {
+        turtleSoupResult.signal
+    } else {
+        "WAIT"
+    }
+
+val conflictingStrategies =
+    silverBulletDirection != "WAIT" &&
+    turtleSoupDirection != "WAIT" &&
+    silverBulletDirection != turtleSoupDirection
 val signal = when {
-    highRiskNews || conflictingNews -> "WAIT"
+    highRiskNews ||
+conflictingNews ||
+conflictingStrategies -> "WAIT"
 
     finalDifference >= 5 &&
         mainTrend == "BULLISH" &&
