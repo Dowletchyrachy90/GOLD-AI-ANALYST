@@ -2212,28 +2212,61 @@ if (ema9 > ema21) {
             if (wtiChange >= 0.30) buy++
             else if (wtiChange <= -0.30) sell++
         }
-// Silver Bullet confirmation (M15 only)
-if (frame == "M15" &&
-    silverBulletResult.activeWindow &&
-    silverBulletResult.liquiditySweep &&
-    silverBulletResult.displacement &&
-    silverBulletResult.fvg &&
-    silverBulletResult.entry != null &&
-    silverBulletResult.stopLoss != null &&
-    silverBulletResult.takeProfit != null
-) {
-    when (silverBulletResult.signal) {
-        "BUY" -> buy++
-        "SELL" -> sell++
+// Silver Bullet direction (M15 only)
+val silverBulletDirection =
+    if (
+        frame == "M15" &&
+        silverBulletResult.activeWindow &&
+        silverBulletResult.liquiditySweep &&
+        silverBulletResult.displacement &&
+        silverBulletResult.fvg &&
+        silverBulletResult.entry != null &&
+        silverBulletResult.stopLoss != null &&
+        silverBulletResult.takeProfit != null &&
+        silverBulletResult.signal in listOf("BUY", "SELL")
+    ) {
+        silverBulletResult.signal
+    } else {
+        "WAIT"
     }
-}
-// Turtle Soup confirmation (M15 only)
-if (frame == "M15" &&
-    turtleSoupResult.liquiditySweep
-) {
-    when (turtleSoupResult.signal) {
-        "BUY" -> buy++
-        "SELL" -> sell++
+
+// Turtle Soup direction (M15 only)
+val turtleSoupDirection =
+    if (
+        frame == "M15" &&
+        turtleSoupResult.liquiditySweep &&
+        turtleSoupResult.signal in listOf("BUY", "SELL")
+    ) {
+        turtleSoupResult.signal
+    } else {
+        "WAIT"
+    }
+
+// Count strategy confirmation only once
+when {
+    silverBulletDirection != "WAIT" &&
+        turtleSoupDirection != "WAIT" -> {
+        if (silverBulletDirection == turtleSoupDirection) {
+            when (silverBulletDirection) {
+                "BUY" -> buy++
+                "SELL" -> sell++
+            }
+        }
+        // Opposite directions: no strategy vote
+    }
+
+    silverBulletDirection != "WAIT" -> {
+        when (silverBulletDirection) {
+            "BUY" -> buy++
+            "SELL" -> sell++
+        }
+    }
+
+    turtleSoupDirection != "WAIT" -> {
+        when (turtleSoupDirection) {
+            "BUY" -> buy++
+            "SELL" -> sell++
+        }
     }
 }
     val newsImpactScore = news
@@ -2265,33 +2298,7 @@ val hasSellNews = news.any { item ->
 val conflictingNews = hasBuyNews && hasSellNews
 val newsVotes = newsImpactScore / 20
 val finalDifference = difference + newsVotes
-// Detect conflict between Silver Bullet and Turtle Soup
-val silverBulletDirection =
-    if (
-        frame == "M15" &&
-        silverBulletResult.activeWindow &&
-        silverBulletResult.liquiditySweep &&
-        silverBulletResult.displacement &&
-        silverBulletResult.fvg &&
-        silverBulletResult.entry != null &&
-        silverBulletResult.stopLoss != null &&
-        silverBulletResult.takeProfit != null
-    ) {
-        silverBulletResult.signal
-    } else {
-        "WAIT"
-    }
 
-val turtleSoupDirection =
-    if (
-        frame == "M15" &&
-        turtleSoupResult.liquiditySweep &&
-        turtleSoupResult.signal in listOf("BUY", "SELL")
-    ) {
-        turtleSoupResult.signal
-    } else {
-        "WAIT"
-    }
 
 val conflictingStrategies =
     silverBulletDirection != "WAIT" &&
