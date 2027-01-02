@@ -221,53 +221,74 @@ private fun isSilverBulletWindow(timestamp: Long): Boolean {
 private fun detectLiquiditySweep(
     candles: List<Candle>,
     atr: Double,
-    lookback: Int = 10
+    lookback: Int = 40
 ): String {
 
     if (
-        lookback <= 0 ||
-        candles.size < lookback + 1 ||
+        lookback < 5 ||
+        candles.size < lookback.coerceAtMost(40) ||
         !atr.isFinite() ||
         atr <= 0.0
     ) {
         return "WAIT"
     }
 
-    val previous = candles
-        .drop(candles.size - lookback - 1)
-        .dropLast(1)
-
+    val sweepIndex = candles.lastIndex
     val last = candles.last()
 
-    if (
-        !last.open.isFinite() ||
-        !last.high.isFinite() ||
-        !last.low.isFinite() ||
-        !last.close.isFinite() ||
-        last.low <= 0.0 ||
-        last.high <= last.low ||
-        last.open < last.low ||
-        last.open > last.high ||
-        last.close < last.low ||
-        last.close > last.high ||
-        previous.any {
-            !it.open.isFinite() ||
-            !it.high.isFinite() ||
-            !it.low.isFinite() ||
-            !it.close.isFinite() ||
-            it.low <= 0.0 ||
-            it.high <= it.low ||
-            it.open < it.low ||
-            it.open > it.high ||
-            it.close < it.low ||
-            it.close > it.high
-        }
-    ) {
+    // Validate OHLC data
+    if (candles.any { candle ->
+        !candle.open.isFinite() ||
+        !candle.high.isFinite() ||
+        !candle.low.isFinite() ||
+        !candle.close.isFinite() ||
+        candle.low <= 0.0 ||
+        candle.high <= candle.low ||
+        candle.open < candle.low ||
+        candle.open > candle.high ||
+        candle.close < candle.low ||
+        candle.close > candle.high
+    }) {
         return "WAIT"
     }
 
-    val previousHigh = previous.maxOf { it.high }
-    val previousLow = previous.minOf { it.low }
+    // Search only confirmed pivots within the lookback window.
+    // Two candles on the left and two on the right are required.
+    // The sweep candle itself cannot confirm a pivot.
+    val startIndex = maxOf(2, sweepIndex - lookback)
+    val endIndex = sweepIndex - 3
+
+    if (startIndex > endIndex) {
+        return "WAIT"
+    }
+
+    var confirmedSwingHigh: Double? = null
+    var confirmedSwingLow: Double? = null
+
+    for (i in startIndex..endIndex) {
+
+        val pivot = candles[i]
+
+        val isSwingHigh =
+            pivot.high > candles[i - 1].high &&
+            pivot.high > candles[i - 2].high &&
+            pivot.high > candles[i + 1].high &&
+            pivot.high > candles[i + 2].high
+
+        val isSwingLow =
+            pivot.low < candles[i - 1].low &&
+            pivot.low < candles[i - 2].low &&
+            pivot.low < candles[i + 1].low &&
+            pivot.low < candles[i + 2].low
+
+        if (isSwingHigh) {
+            confirmedSwingHigh = pivot.high
+        }
+
+        if (isSwingLow) {
+            confirmedSwingLow = pivot.low
+        }
+    }
 
     val body = abs(last.close - last.open)
     val lowerWick = minOf(last.open, last.close) - last.low
@@ -276,13 +297,18 @@ private fun detectLiquiditySweep(
     val minimumSweep = atr * 0.10
 
     return when {
-        last.low < previousLow - minimumSweep &&
-            last.close > previousLow &&
+
+        // Bullish liquidity sweep
+        confirmedSwingLow != null &&
+            last.low < confirmedSwingLow - minimumSweep &&
+            last.close > confirmedSwingLow &&
             last.close > last.open &&
             lowerWick >= body * 0.5 -> "BUY"
 
-        last.high > previousHigh + minimumSweep &&
-            last.close < previousHigh &&
+        // Bearish liquidity sweep
+        confirmedSwingHigh != null &&
+            last.high > confirmedSwingHigh + minimumSweep &&
+            last.close < confirmedSwingHigh &&
             last.close < last.open &&
             upperWick >= body * 0.5 -> "SELL"
 
@@ -565,7 +591,8 @@ data class MarketStructureResult(
     val bearishBOS: Boolean,
     val swingHigh: Double?,
     val swingLow: Double?,
-    val reason: String
+    val reason: String,
+    val trend: String = "NEUTRAL"
 )
 data class FVGResult(
     val detected: Boolean,
@@ -591,17 +618,18 @@ private fun detectMarketStructure(
 ): MarketStructureResult {
 
     fun waitResult(reason: String): MarketStructureResult {
-        return MarketStructureResult(
-            signal = "WAIT",
-            bullishMSS = false,
-            bearishMSS = false,
-            bullishBOS = false,
-            bearishBOS = false,
-            swingHigh = null,
-            swingLow = null,
-            reason = reason
-        )
-    }
+    return MarketStructureResult(
+        signal = "WAIT",
+        bullishMSS = false,
+        bearishMSS = false,
+        bullishBOS = false,
+        bearishBOS = false,
+        swingHigh = null,
+        swingLow = null,
+        reason = reason,
+        trend = "NEUTRAL"
+    )
+}
 
     if (lookback < 2 ||
     candles.size < 10 ||
@@ -742,7 +770,8 @@ val bearishMSS = trend == "BULLISH" && bearishBreak
         bearishBOS = bearishBOS,
         swingHigh = lastSwingHigh,
         swingLow = lastSwingLow,
-        reason = reason
+       reason = reason,
+trend = trend
     )
 }
 
@@ -798,15 +827,43 @@ private fun calculateSilverBullet(
     val smartFVG = detectSmartFVG(candles, atr, sweep)
     val fvg = smartFVG.detected && smartFVG.strong
 
-    // 4. Market Structure
-   val marketStructure = detectMarketStructure(
-    candles.dropLast(1),
+// 4. Market Structure — MSS must occur after Sweep
+
+// Determine market structure using candles BEFORE the Sweep.
+val preSweepCandles = candles.take(candles.size - 3)
+
+val preSweepStructure = detectMarketStructure(
+    preSweepCandles,
     atr
 )
 
+// The displacement candle occurs immediately after the Sweep.
+val displacementCandle = candles[candles.size - 2]
+
 val mssConfirmed = when (sweep) {
-    "BUY" -> marketStructure.bullishMSS
-    "SELL" -> marketStructure.bearishMSS
+
+    "BUY" ->
+        preSweepStructure.trend == "BEARISH" &&
+        preSweepStructure.swingLow != null &&
+        sweepCandle.low <
+            preSweepStructure.swingLow - atr * 0.1 &&
+        sweepCandle.close > preSweepStructure.swingLow &&
+        preSweepStructure.swingHigh != null &&
+        displacementCandle.close >
+            preSweepStructure.swingHigh + atr * 0.1 &&
+        displacement
+
+    "SELL" ->
+        preSweepStructure.trend == "BULLISH" &&
+        preSweepStructure.swingHigh != null &&
+        sweepCandle.high >
+            preSweepStructure.swingHigh + atr * 0.1 &&
+        sweepCandle.close < preSweepStructure.swingHigh &&
+        preSweepStructure.swingLow != null &&
+        displacementCandle.close <
+            preSweepStructure.swingLow - atr * 0.1 &&
+        displacement
+
     else -> false
 }
 
@@ -853,22 +910,27 @@ val mssConfirmed = when (sweep) {
         }
     }
 
-    // 7. Intersection of FVG and OTE
-   val overlapLow = maxOf(fvgLow, ote.zoneLow)
+// 7. Intersection of FVG and OTE
+val overlapLow = maxOf(fvgLow, ote.zoneLow)
 val overlapHigh = minOf(fvgHigh, ote.zoneHigh)
-    if (!overlapLow.isFinite() ||
-        !overlapHigh.isFinite() ||
-        overlapLow >= overlapHigh
-    ) {
-        return SilverBulletResult(
-            true, "WAIT", true, true,
-            true, null, null,
-            "FVG and OTE zones do not overlap"
-        )
-    }
+
+if (
+    !overlapLow.isFinite() ||
+    !overlapHigh.isFinite() ||
+    overlapLow >= overlapHigh
+) {
+    return SilverBulletResult(
+        true, "WAIT", true, true,
+        true, null, null,
+        "FVG and OTE zones do not overlap"
+    )
+}
+
+// 8. Current price and pending limit entry
 val currentPrice = candles.last().close
 
-if (!currentPrice.isFinite() ||
+if (
+    !currentPrice.isFinite() ||
     currentPrice <= 0.0 ||
     currentPrice < overlapLow ||
     currentPrice > overlapHigh
@@ -879,10 +941,26 @@ if (!currentPrice.isFinite() ||
         "Current price outside FVG + OTE overlap"
     )
 }
-    // Entry at the middle of the common zone
-    val entry = (overlapLow + overlapHigh) / 2.0
 
-  // 8. Stop Loss beyond Sweep with ATR buffer
+// Entry at the middle of the common zone
+val entry = (overlapLow + overlapHigh) / 2.0
+
+// Validate pending limit entry
+val validPendingEntry = when (sweep) {
+    "BUY" -> currentPrice > entry
+    "SELL" -> currentPrice < entry
+    else -> false
+}
+
+if (!validPendingEntry) {
+    return SilverBulletResult(
+        true, "WAIT", true, true,
+        true, null, null,
+        "Limit entry already passed or invalid"
+    )
+}
+
+// 9. Stop Loss beyond Sweep with ATR buffer
 val slBuffer = atr * 0.05
 
 val stopLoss = when (sweep) {
@@ -896,6 +974,7 @@ val stopLoss = when (sweep) {
     )
 }
 
+// Validate Entry and Stop Loss
 if (
     !entry.isFinite() ||
     !stopLoss.isFinite() ||
@@ -910,8 +989,7 @@ if (
         "Invalid entry or stop loss"
     )
 }
-
-// 9. Risk / Reward calculation
+// 10. Risk / Reward calculation
 val risk = abs(entry - stopLoss)
 
 if (!risk.isFinite() || risk <= 0.0) {
@@ -927,6 +1005,7 @@ val riskReward = 1.5
 val takeProfit = when (sweep) {
     "BUY" -> entry + risk * riskReward
     "SELL" -> entry - risk * riskReward
+
     else -> return SilverBulletResult(
         true, "WAIT", true, true,
         true, null, null,
@@ -941,7 +1020,6 @@ if (!takeProfit.isFinite() || takeProfit <= 0.0) {
         "Invalid take profit"
     )
 }
-
 return SilverBulletResult(
     activeWindow = true,
     signal = sweep,
