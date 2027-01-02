@@ -1,5 +1,8 @@
 package com.goldai.analyst
-
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -82,7 +85,8 @@ data class SilverBulletResult(
     val fvg: Boolean,
     val entry: Double?,
     val stopLoss: Double?,
-    val reason: String
+    val reason: String,
+    val takeProfit: Double? = null
 )
 data class TurtleSoupResult(
     val signal: String,
@@ -148,20 +152,23 @@ private fun detectTurtleSoup(
         candle.high - maxOf(candle.open, candle.close)
 
     val minimumSweep = atr * 0.10
+val minimumReturn = atr * 0.05
 
-    val bullishSweep =
-        candle.low < pdl &&
-        candle.close > pdl &&
-        candle.close > candle.open &&
-        (pdl - candle.low) >= minimumSweep &&
-        lowerWick >= body
+val bullishSweep =
+    candle.low < pdl &&
+    candle.close > pdl &&
+    candle.close > candle.open &&
+    (pdl - candle.low) >= minimumSweep &&
+    (candle.close - pdl) >= minimumReturn &&
+    lowerWick >= body
 
-    val bearishSweep =
-        candle.high > pdh &&
-        candle.close < pdh &&
-        candle.close < candle.open &&
-        (candle.high - pdh) >= minimumSweep &&
-        upperWick >= body
+val bearishSweep =
+    candle.high > pdh &&
+    candle.close < pdh &&
+    candle.close < candle.open &&
+    (candle.high - pdh) >= minimumSweep &&
+    (pdh - candle.close) >= minimumReturn &&
+    upperWick >= body
 
     return when {
 
@@ -213,9 +220,16 @@ private fun isSilverBulletWindow(timestamp: Long): Boolean {
 
 private fun detectLiquiditySweep(
     candles: List<Candle>,
+    atr: Double,
     lookback: Int = 10
 ): String {
-    if (lookback <= 0 || candles.size < lookback + 1) {
+
+    if (
+        lookback <= 0 ||
+        candles.size < lookback + 1 ||
+        !atr.isFinite() ||
+        atr <= 0.0
+    ) {
         return "WAIT"
     }
 
@@ -225,29 +239,32 @@ private fun detectLiquiditySweep(
 
     val last = candles.last()
 
-    if (!last.open.isFinite() ||
-    !last.high.isFinite() ||
-    !last.low.isFinite() ||
-    !last.close.isFinite() ||
-    last.low <= 0.0 ||
-    last.high <= last.low ||
-    last.open < last.low ||
-    last.open > last.high ||
-    last.close < last.low ||
-    last.close > last.high ||
-    previous.any {
-        !it.open.isFinite() ||
-        !it.high.isFinite() ||
-        !it.low.isFinite() ||
-        !it.close.isFinite() ||
-        it.low <= 0.0 ||
-        it.high <= it.low ||
-        it.open < it.low ||
-        it.open > it.high ||
-        it.close < it.low ||
-        it.close > it.high
+    if (
+        !last.open.isFinite() ||
+        !last.high.isFinite() ||
+        !last.low.isFinite() ||
+        !last.close.isFinite() ||
+        last.low <= 0.0 ||
+        last.high <= last.low ||
+        last.open < last.low ||
+        last.open > last.high ||
+        last.close < last.low ||
+        last.close > last.high ||
+        previous.any {
+            !it.open.isFinite() ||
+            !it.high.isFinite() ||
+            !it.low.isFinite() ||
+            !it.close.isFinite() ||
+            it.low <= 0.0 ||
+            it.high <= it.low ||
+            it.open < it.low ||
+            it.open > it.high ||
+            it.close < it.low ||
+            it.close > it.high
+        }
+    ) {
+        return "WAIT"
     }
-) return "WAIT"
 
     val previousHigh = previous.maxOf { it.high }
     val previousLow = previous.minOf { it.low }
@@ -256,13 +273,15 @@ private fun detectLiquiditySweep(
     val lowerWick = minOf(last.open, last.close) - last.low
     val upperWick = last.high - maxOf(last.open, last.close)
 
+    val minimumSweep = atr * 0.10
+
     return when {
-        last.low < previousLow &&
+        last.low < previousLow - minimumSweep &&
             last.close > previousLow &&
             last.close > last.open &&
             lowerWick >= body * 0.5 -> "BUY"
 
-        last.high > previousHigh &&
+        last.high > previousHigh + minimumSweep &&
             last.close < previousHigh &&
             last.close < last.open &&
             upperWick >= body * 0.5 -> "SELL"
@@ -375,17 +394,22 @@ if (direction != "BUY" && direction != "SELL") {
         )
     }
 
-    val body = kotlin.math.abs(middle.close - middle.open)
+   val body = kotlin.math.abs(middle.close - middle.open)
+val range = middle.high - middle.low
 
-    val displacement = when (direction) {
-        "BUY" -> middle.close > middle.open &&
-                body >= atr * 0.7
+val displacement = when (direction) {
+    "BUY" -> middle.close > middle.open &&
+            body >= atr * 0.7 &&
+            range > 0.0 &&
+            body / range >= 0.6
 
-        "SELL" -> middle.close < middle.open &&
-                body >= atr * 0.7
+    "SELL" -> middle.close < middle.open &&
+            body >= atr * 0.7 &&
+            range > 0.0 &&
+            body / range >= 0.6
 
-        else -> false
-    }
+    else -> false
+}
 
     val strong = gap >= atr * 0.15 && displacement
 
@@ -562,6 +586,7 @@ data class OTEResult(
 
 private fun detectMarketStructure(
     candles: List<Candle>,
+    atr: Double,
     lookback: Int = 10
 ): MarketStructureResult {
 
@@ -578,9 +603,13 @@ private fun detectMarketStructure(
         )
     }
 
-    if (lookback < 2 || candles.size < 10) {
-        return waitResult("Not enough candles")
-    }
+    if (lookback < 2 ||
+    candles.size < 10 ||
+    !atr.isFinite() ||
+    atr <= 0.0
+) {
+    return waitResult("Not enough valid candles or ATR")
+}
 
     val scanBars = maxOf(lookback * 4, 40)
     val recent = candles.takeLast(scanBars)
@@ -648,22 +677,39 @@ private fun detectMarketStructure(
         else -> "NEUTRAL"
     }
 
-    val previousClose = recent[recent.size - 2].close
-    val last = recent.last()
+   val previousClose = recent[recent.size - 2].close
+val last = recent.last()
 
-    val bullishBreak =
-        previousClose <= lastSwingHigh &&
-        last.close > lastSwingHigh
+val body = abs(last.close - last.open)
+val range = last.high - last.low
 
-    val bearishBreak =
-        previousClose >= lastSwingLow &&
-        last.close < lastSwingLow
+val bullishDisplacement =
+    last.close > last.open &&
+    body >= atr * 0.7 &&
+    range > 0.0 &&
+    body / range >= 0.6
 
-    val bullishBOS = trend == "BULLISH" && bullishBreak
-    val bearishBOS = trend == "BEARISH" && bearishBreak
+val bearishDisplacement =
+    last.close < last.open &&
+    body >= atr * 0.7 &&
+    range > 0.0 &&
+    body / range >= 0.6
 
-    val bullishMSS = trend == "BEARISH" && bullishBreak
-    val bearishMSS = trend == "BULLISH" && bearishBreak
+val bullishBreak =
+    previousClose <= lastSwingHigh &&
+    last.close > lastSwingHigh + atr * 0.1 &&
+    bullishDisplacement
+
+val bearishBreak =
+    previousClose >= lastSwingLow &&
+    last.close < lastSwingLow - atr * 0.1 &&
+    bearishDisplacement
+
+val bullishBOS = trend == "BULLISH" && bullishBreak
+val bearishBOS = trend == "BEARISH" && bearishBreak
+
+val bullishMSS = trend == "BEARISH" && bullishBreak
+val bearishMSS = trend == "BULLISH" && bearishBreak
 
     val signal = when {
         bullishMSS || bullishBOS -> "BUY"
@@ -726,7 +772,10 @@ private fun calculateSilverBullet(
     }
 
     // 1. Liquidity Sweep
-    val sweep = detectLiquiditySweep(candles.dropLast(2))
+    val sweep = detectLiquiditySweep(
+    candles.dropLast(2),
+    atr
+)
 
     if (sweep == "WAIT") {
         return SilverBulletResult(
@@ -750,7 +799,10 @@ private fun calculateSilverBullet(
     val fvg = smartFVG.detected && smartFVG.strong
 
     // 4. Market Structure
-   val marketStructure = detectMarketStructure(candles)
+   val marketStructure = detectMarketStructure(
+    candles.dropLast(1),
+    atr
+)
 
 val mssConfirmed = when (sweep) {
     "BUY" -> marketStructure.bullishMSS
@@ -830,43 +882,78 @@ if (!currentPrice.isFinite() ||
     // Entry at the middle of the common zone
     val entry = (overlapLow + overlapHigh) / 2.0
 
-    // 8. Stop Loss beyond Sweep
-    val stopLoss = when (sweep) {
-        "BUY" -> sweepCandle.low
-        "SELL" -> sweepCandle.high
-        else -> return SilverBulletResult(
-            true, "WAIT", true, true,
-            true, null, null,
-            "Invalid direction"
-        )
-    }
+  // 8. Stop Loss beyond Sweep with ATR buffer
+val slBuffer = atr * 0.05
 
-    if (!entry.isFinite() ||
-        !stopLoss.isFinite() ||
-        entry <= 0.0 ||
-        stopLoss <= 0.0 ||
-        (sweep == "BUY" && entry <= stopLoss) ||
-        (sweep == "SELL" && entry >= stopLoss)
-    ) {
-        return SilverBulletResult(
-            true, "WAIT", true, true,
-            true, null, null,
-            "Invalid entry or stop loss"
-        )
-    }
+val stopLoss = when (sweep) {
+    "BUY" -> sweepCandle.low - slBuffer
+    "SELL" -> sweepCandle.high + slBuffer
 
-    return SilverBulletResult(
-        activeWindow = true,
-        signal = sweep,
-        liquiditySweep = true,
-        displacement = true,
-        fvg = true,
-        entry = entry,
-        stopLoss = stopLoss,
-        reason = "Silver Bullet confirmed: FVG + OTE overlap"
+    else -> return SilverBulletResult(
+        true, "WAIT", true, true,
+        true, null, null,
+        "Invalid direction"
     )
 }
 
+if (
+    !entry.isFinite() ||
+    !stopLoss.isFinite() ||
+    entry <= 0.0 ||
+    stopLoss <= 0.0 ||
+    (sweep == "BUY" && entry <= stopLoss) ||
+    (sweep == "SELL" && entry >= stopLoss)
+) {
+    return SilverBulletResult(
+        true, "WAIT", true, true,
+        true, null, null,
+        "Invalid entry or stop loss"
+    )
+}
+
+// 9. Risk / Reward calculation
+val risk = abs(entry - stopLoss)
+
+if (!risk.isFinite() || risk <= 0.0) {
+    return SilverBulletResult(
+        true, "WAIT", true, true,
+        true, null, null,
+        "Invalid risk distance"
+    )
+}
+
+val riskReward = 1.5
+
+val takeProfit = when (sweep) {
+    "BUY" -> entry + risk * riskReward
+    "SELL" -> entry - risk * riskReward
+    else -> return SilverBulletResult(
+        true, "WAIT", true, true,
+        true, null, null,
+        "Invalid direction"
+    )
+}
+
+if (!takeProfit.isFinite() || takeProfit <= 0.0) {
+    return SilverBulletResult(
+        true, "WAIT", true, true,
+        true, null, null,
+        "Invalid take profit"
+    )
+}
+
+return SilverBulletResult(
+    activeWindow = true,
+    signal = sweep,
+    liquiditySweep = true,
+    displacement = true,
+    fvg = true,
+    entry = entry,
+    stopLoss = stopLoss,
+    reason = "Silver Bullet confirmed: FVG + OTE overlap, RR 1:1.5",
+    takeProfit = takeProfit
+)
+  }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -960,29 +1047,31 @@ data class EconomicNews(
     val date: String,
     val impact: String
 )
+private fun parseNewsDate(dateText: String): Long? {
+    val value = dateText.trim()
+
+    return runCatching {
+        Instant.parse(value).toEpochMilli()
+    }.getOrNull()
+        ?: runCatching {
+            OffsetDateTime.parse(
+                value,
+                DateTimeFormatter.ISO_DATE_TIME
+            ).toInstant().toEpochMilli()
+        }.getOrNull()
+        ?: runCatching {
+            ZonedDateTime.parse(
+                value,
+                DateTimeFormatter.RFC_1123_DATE_TIME
+            ).toInstant().toEpochMilli()
+        }.getOrNull()
+}
+
 private fun isRecentNews(dateText: String): Boolean {
-    val formats = listOf(
-        "EEE, dd MMM yyyy HH:mm:ss z",
-        "yyyy-MM-dd'T'HH:mm:ssXXX",
-        "yyyy-MM-dd'T'HH:mm:ss'Z'"
-    )
+    val publishedAt = parseNewsDate(dateText) ?: return false
+    val age = System.currentTimeMillis() - publishedAt
 
-    for (format in formats) {
-        try {
-            val parser = SimpleDateFormat(format, Locale.US)
-            parser.isLenient = false
-
-            val date = parser.parse(dateText) ?: continue
-            val age = System.currentTimeMillis() - date.time
-
-            if (age in 0..86400000L) {
-                return true
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    return false
+    return age in 0L..86400000L
 }
 private suspend fun getEconomicNews(): List<EconomicNews> =
     withContext(Dispatchers.IO) {
@@ -1209,94 +1298,159 @@ private suspend fun getCachedMarketChangePercent(
 }
 private var previousDayLevelsCache: PreviousDayLevels? = null
 private var previousDayLevelsCacheTime = 0L
+private var previousDayLevelsCacheSessionStart = 0L
 
 private const val PDH_PDL_CACHE_DURATION = 300_000L
 private suspend fun fetchPreviousDayLevels(): PreviousDayLevels =
     withContext(Dispatchers.IO) {
 
-        val url = URL(
-            "https://api.bybit.com/v5/market/kline" +
-                "?category=linear&symbol=XAUUSDT" +
-                "&interval=D&limit=3"
-        )
+        val zone = java.time.ZoneId.of("America/New_York")
+        val now = java.time.ZonedDateTime.now(zone)
 
-        val connection =
-            url.openConnection() as HttpURLConnection
+        val todayBoundary = java.time.LocalDateTime
+            .of(now.toLocalDate(), java.time.LocalTime.of(17, 0))
+            .atZone(zone)
 
-        connection.connectTimeout = 15000
-        connection.readTimeout = 15000
-
-        val response = try {
-            check(
-                connection.responseCode ==
-                    HttpURLConnection.HTTP_OK
-            ) {
-                "Bybit PDH/PDL HTTP error"
-            }
-
-            connection.inputStream.bufferedReader().use {
-                it.readText()
-            }
-        } finally {
-            connection.disconnect()
+        val currentSessionStart = if (now >= todayBoundary) {
+            todayBoundary
+        } else {
+            todayBoundary.minusDays(1)
         }
 
-        val json = JSONObject(response)
+        for (dayOffset in 1..7) {
 
-        check(json.getInt("retCode") == 0) {
-            "Bybit PDH/PDL error: ${json.optString("retMsg")}"
-        }
+            val sessionEnd =
+                currentSessionStart.minusDays(dayOffset - 1L)
 
-        val array = json.getJSONObject("result")
-            .getJSONArray("list")
+            val sessionStart =
+                sessionEnd.minusDays(1)
 
-        val now = System.currentTimeMillis()
-        val dayMillis = 24L * 60 * 60 * 1000
+            val startMillis =
+                sessionStart.toInstant().toEpochMilli()
 
-        val completed = (0 until array.length())
-            .map { array.getJSONArray(it) }
-            .filter { candle ->
-                val start = candle.getString(0).toLong()
-                start + dayMillis <= now
+            val endMillis =
+                sessionEnd.toInstant().toEpochMilli()
+
+            try {
+                val url = URL(
+                    "https://api.bybit.com/v5/market/kline" +
+                        "?category=linear&symbol=XAUUSDT" +
+                        "&interval=15&start=$startMillis" +
+                        "&end=$endMillis&limit=100"
+                )
+
+                val connection =
+                    url.openConnection() as HttpURLConnection
+
+                connection.connectTimeout = 15000
+                connection.readTimeout = 15000
+
+                val response = try {
+                    check(
+                        connection.responseCode ==
+                            HttpURLConnection.HTTP_OK
+                    ) {
+                        "Bybit PDH/PDL HTTP error"
+                    }
+
+                    connection.inputStream.bufferedReader().use {
+                        it.readText()
+                    }
+                } finally {
+                    connection.disconnect()
+                }
+
+                val json = JSONObject(response)
+
+                check(json.getInt("retCode") == 0) {
+                    "Bybit PDH/PDL error: ${json.optString("retMsg")}"
+                }
+
+                val array = json.getJSONObject("result")
+                    .getJSONArray("list")
+
+                val candles = (0 until array.length())
+                    .map { array.getJSONArray(it) }
+                    .filter { candle ->
+                        val timestamp =
+                            candle.getString(0).toLong()
+
+                        timestamp >= startMillis &&
+                            timestamp < endMillis
+                    }
+
+                if (candles.size < 90) {
+                    continue
+                }
+
+                val highs = candles.map {
+                    it.getString(2).toDouble()
+                }
+
+                val lows = candles.map {
+                    it.getString(3).toDouble()
+                }
+
+                if (
+                    !highs.all {
+                        it.isFinite() && it > 0.0
+                    } ||
+                    !lows.all {
+                        it.isFinite() && it > 0.0
+                    }
+                ) {
+                    continue
+                }
+
+                val pdh = highs.maxOrNull()
+                    ?: continue
+
+                val pdl = lows.minOrNull()
+                    ?: continue
+
+                if (pdh <= pdl) {
+                    continue
+                }
+
+                return@withContext PreviousDayLevels(
+                    pdh = pdh,
+                    pdl = pdl
+                )
+
+            } catch (_: Exception) {
+                continue
             }
-            .sortedByDescending {
-                it.getString(0).toLong()
-            }
-
-        check(completed.isNotEmpty()) {
-            "No completed daily candle for PDH/PDL"
         }
 
-        val previous = completed.first()
-
-        val high = previous.getString(2).toDouble()
-        val low = previous.getString(3).toDouble()
-
-        check(
-            high.isFinite() &&
-            low.isFinite() &&
-            high > 0.0 &&
-            low > 0.0 &&
-            high > low
-        ) {
-            "Invalid PDH/PDL values"
-        }
-
-        PreviousDayLevels(
-            pdh = high,
-            pdl = low
-        )
+        error("No valid previous trading session found")
     }
 private suspend fun getPreviousDayLevels(): PreviousDayLevels {
     val now = System.currentTimeMillis()
+
+    val zone = java.time.ZoneId.of("America/New_York")
+    val nyNow = java.time.Instant.ofEpochMilli(now)
+        .atZone(zone)
+
+    val todayBoundary = java.time.LocalDateTime
+        .of(nyNow.toLocalDate(), java.time.LocalTime.of(17, 0))
+        .atZone(zone)
+
+    val currentSessionStart = if (nyNow >= todayBoundary) {
+        todayBoundary
+    } else {
+        todayBoundary.minusDays(1)
+    }
+
+    val sessionStartMillis =
+        currentSessionStart.toInstant().toEpochMilli()
 
     synchronized(marketChangeCache) {
         val cached = previousDayLevelsCache
 
         if (
             cached != null &&
-            now - previousDayLevelsCacheTime <
-                PDH_PDL_CACHE_DURATION
+            previousDayLevelsCacheSessionStart == sessionStartMillis &&
+            now - previousDayLevelsCacheTime < PDH_PDL_CACHE_DURATION
         ) {
             return cached
         }
@@ -1306,12 +1460,56 @@ private suspend fun getPreviousDayLevels(): PreviousDayLevels {
 
     synchronized(marketChangeCache) {
         previousDayLevelsCache = freshLevels
-        previousDayLevelsCacheTime =
-            System.currentTimeMillis()
+        previousDayLevelsCacheTime = System.currentTimeMillis()
+        previousDayLevelsCacheSessionStart = sessionStartMillis
     }
 
     return freshLevels
 }
+
+private suspend fun getMultiTimeframeAnalysis(
+    news: List<EconomicNews>
+): Map<String, Analysis> {
+
+    val timeframes = listOf("M15", "H1", "H4", "D1")
+
+    val results = linkedMapOf<String, Analysis>()
+
+    for (timeframe in timeframes) {
+        results[timeframe] = getAnalysis(timeframe, news)
+    }
+
+    return results
+}
+
+private fun getConfirmedSignal(
+    results: List<TimeframeResult>
+): String {
+
+    if (
+        results.size != 4 ||
+        results.map { it.timeframe }.toSet() !=
+            setOf("M15", "H1", "H4", "D1") ||
+        results.any {
+            it.signal !in listOf("BUY", "SELL", "WAIT")
+        }
+    ) {
+        return "WAIT"
+    }
+
+    val h4 = results.find { it.timeframe == "H4" }?.signal
+    val d1 = results.find { it.timeframe == "D1" }?.signal
+
+    val buyCount = results.count { it.signal == "BUY" }
+    val sellCount = results.count { it.signal == "SELL" }
+
+    return when {
+        buyCount >= 3 && h4 == "BUY" && d1 == "BUY" -> "BUY"
+        sellCount >= 3 && h4 == "SELL" && d1 == "SELL" -> "SELL"
+        else -> "WAIT"
+    }
+}
+
 private suspend fun getAnalysis(
     frame: String,
     news: List<EconomicNews>
@@ -1784,8 +1982,10 @@ for (i in period + 1 until closes.size) {
     )
 
     smoothedTR = smoothedTR - smoothedTR / period + tr
+
     smoothedPlusDM =
         smoothedPlusDM - smoothedPlusDM / period + plusDM
+
     smoothedMinusDM =
         smoothedMinusDM - smoothedMinusDM / period + minusDM
 
@@ -1802,7 +2002,7 @@ require(dxValues.size >= period) {
     "Not enough DX values for ADX"
 }
 
-// Начальный ADX — среднее первых 14 значений DX
+// Начальный ADX
 var adx = dxValues.take(period).average()
 
 // Последующее сглаживание Уайлдера
@@ -1888,7 +2088,9 @@ if (ema9 > ema21) {
 if (silverBulletResult.activeWindow &&
     silverBulletResult.liquiditySweep &&
     silverBulletResult.displacement &&
-    silverBulletResult.fvg
+    silverBulletResult.fvg &&
+    (silverBulletResult.signal == "BUY" ||
+     silverBulletResult.signal == "SELL")
 ) {
     when (silverBulletResult.signal) {
         "BUY" -> buy++
@@ -1973,7 +2175,9 @@ val score = if (signal == "WAIT") {
 
         val stopDistance = atrValue * 1.5
         val entry = price
-
+require(signal in listOf("BUY", "SELL", "WAIT")) {
+    "Invalid trading signal"
+}
         val sl = when (signal) {
             "BUY" -> entry - stopDistance
             "SELL" -> entry + stopDistance
@@ -2014,49 +2218,6 @@ val score = if (signal == "WAIT") {
             turtleSoupReason = turtleSoupResult.reason
         )
     }
-private suspend fun getMultiTimeframeAnalysis(
-    news: List<EconomicNews>
-): Map<String, Analysis> {
-
-    val timeframes = listOf("M15", "H1", "H4", "D1")
-
-    val results = linkedMapOf<String, Analysis>()
-
-    for (timeframe in timeframes) {
-        results[timeframe] = getAnalysis(timeframe, news)
-    }
-
-    return results
-}
-
-private fun getConfirmedSignal(
-    results: List<TimeframeResult>
-): String {
-
-    if (
-        results.size != 4 ||
-        results.map { it.timeframe }.toSet() !=
-            setOf("M15", "H1", "H4", "D1") ||
-        results.any {
-            it.signal !in listOf("BUY", "SELL", "WAIT")
-        }
-    ) {
-        return "WAIT"
-    }
-
-    val h4 = results.find { it.timeframe == "H4" }?.signal
-    val d1 = results.find { it.timeframe == "D1" }?.signal
-
-    val buyCount = results.count { it.signal == "BUY" }
-    val sellCount = results.count { it.signal == "SELL" }
-
-    return when {
-        buyCount >= 3 && h4 == "BUY" && d1 == "BUY" -> "BUY"
-        sellCount >= 3 && h4 == "SELL" && d1 == "SELL" -> "SELL"
-        else -> "WAIT"
-    }
-}
-
 private fun getSignalQuality(
     results: List<TimeframeResult>,
     signal: String
@@ -2325,7 +2486,7 @@ tickerError = ""
 }
 
 // TECHNICAL ANALYSIS: обновление каждые 15 секунд
-LaunchedEffect(isRunning, timeframe) {
+LaunchedEffect(isRunning, timeframe, economicNews) {
 
     if (isRunning) {
 
